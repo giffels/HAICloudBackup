@@ -21,10 +21,19 @@ import requests
 from requests import Response
 from requests.cookies import RequestsCookieJar
 from requests.structures import CaseInsensitiveDict
+from urllib3.fields import format_multipart_header_param
 
 _LOGGER = logging.getLogger(__name__)
 
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+
+# Timeouts for sending a backup, in seconds: (send, reply). urllib3 applies
+# the first value to every socket operation while sending the body and the
+# second while waiting for Apple's reply. Both limit a stall, not the total
+# duration, so a slow but steady upload is not affected. Without them a
+# stalled connection would block the worker thread for good, and with it the
+# backup job and every later upload of that backup.
+UPLOAD_TIMEOUT = (30, 300)
 
 
 def create_service(username: str, password: str, session_dir: str) -> PyiCloudService:
@@ -94,10 +103,13 @@ class _MultipartBody:
     ) -> None:
         boundary = uuid.uuid4().hex
         self.content_type = f"multipart/form-data; boundary={boundary}"
+        # Quote the names the way requests' files= upload does; backup names
+        # are chosen by the user and may contain quotes.
         head = (
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{field_name}"; '
-            f'filename="{filename}"\r\n\r\n'
+            "Content-Disposition: form-data; "
+            f"{format_multipart_header_param('name', field_name)}; "
+            f"{format_multipart_header_param('filename', filename)}\r\n\r\n"
         ).encode()
         tail = f"\r\n--{boundary}--\r\n".encode()
         self._parts: list[IO[bytes]] = [io.BytesIO(head), file_object, io.BytesIO(tail)]
@@ -302,7 +314,8 @@ class ICloudBackupClient:
             if self._upload_streaming(reader, remote_name, size, on_progress):
                 return
             # Fallback: pyicloud's own upload (keeps the file in memory and
-            # holds the lock for the whole transfer).
+            # holds the lock for the whole transfer). pyicloud offers no way
+            # to set a timeout here.
             with self._lock:
                 reader.seek(0)
                 self._folder().upload(reader)
@@ -351,10 +364,16 @@ class ICloudBackupClient:
             # Not a requests.Session (pyicloud's is one): it cannot be
             # isolated, so send through it the slow but safe way.
             with self._lock:
-                response = drive.session.post(content_url, data=body, headers=headers)
+                response = drive.session.post(
+                    content_url, data=body, headers=headers, timeout=UPLOAD_TIMEOUT
+                )
         else:
             response = _post_isolated(
-                upload_session, content_url, data=body, headers=headers
+                upload_session,
+                content_url,
+                data=body,
+                headers=headers,
+                timeout=UPLOAD_TIMEOUT,
             )
         drive._raise_if_error(response)  # noqa: SLF001
         file_info = response.json()["singleFile"]

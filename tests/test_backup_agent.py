@@ -39,9 +39,11 @@ class FakeUploadAdapter(BaseAdapter):
         super().__init__()
         self.drive = drive
         self.max_read = 0
+        self.timeouts = []
         self.on_send = None  # hook for tests
 
     def send(self, request, **kwargs):
+        self.timeouts.append(kwargs.get("timeout"))
         if self.on_send:
             self.on_send()
         # Read the body like http.client would, in blocks.
@@ -515,6 +517,8 @@ def test_lock_is_free_while_upload_body_is_sent():
         os.remove(tmp.name)
     assert lock_free == [True]
     assert "b" in [drive.nodes[i]["name"] for i in drive.nodes]
+    # A stalled connection must not block the worker thread for good.
+    assert drive.session.adapter.timeouts == [api.UPLOAD_TIMEOUT]
 
 
 def test_session_that_cannot_be_isolated_posts_under_the_lock():
@@ -524,11 +528,13 @@ def test_session_that_cannot_be_isolated_posts_under_the_lock():
     client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
     adapter = drive.session.adapter
     lock_free = []
+    timeouts = []
 
     class PlainSession:
         """Not a requests.Session."""
 
-        def post(self, url, data=None, headers=None):
+        def post(self, url, data=None, headers=None, timeout=None):
+            timeouts.append(timeout)
             t = threading.Thread(target=lambda: lock_free.append(
                 client._lock.acquire(blocking=False) and (client._lock.release() or True)))
             t.start()
@@ -544,6 +550,7 @@ def test_session_that_cannot_be_isolated_posts_under_the_lock():
     finally:
         os.remove(tmp.name)
     assert lock_free == [False]
+    assert timeouts == [api.UPLOAD_TIMEOUT]
 
 
 def test_upload_body_bypasses_shared_session_state():
@@ -797,3 +804,11 @@ async def test_concurrent_upload_of_same_backup_is_refused():
         assert sorted(b.backup_id for b in await agent.async_list_backups()) == ["abc123", "other"]
         assert DATA_RUNNING_UPLOADS not in hass.data or hass.data[DATA_RUNNING_UPLOADS] == {}
         await hass.async_stop(force=True)
+
+
+def test_multipart_names_are_quoted():
+    body = api._MultipartBody(io.BytesIO(b"abc"), 'my "best".tar', 'my "best".tar', 3)
+    data = body.read()
+    head = data.split(b"\r\n\r\n", 1)[0].decode()
+    assert 'filename="my %22best%22.tar"' in head
+    assert len(data) == len(body)
