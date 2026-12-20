@@ -279,17 +279,14 @@ class ICloudBackupAgent(BackupAgent):
         if time() <= self._cache_expiration:
             return self._cache
 
-        names = await self._hass.async_add_executor_job(self._client.list_file_names)
+        files = await self._hass.async_add_executor_job(
+            self._client.read_files, METADATA_SUFFIX
+        )
         result: dict[str, tuple[AgentBackup, str]] = {}
-        for name in names:
-            if not name.endswith(METADATA_SUFFIX):
-                continue
+        for name, raw in files.items():
             try:
-                raw = await self._hass.async_add_executor_job(
-                    self._client.read_file, name
-                )
                 backup = AgentBackup.from_dict(json_loads_object(raw))
-            except (ValueError, KeyError, TypeError, FileNotFoundError):
+            except (ValueError, KeyError, TypeError):
                 _LOGGER.warning("Ignoring unreadable metadata file %s", name, exc_info=True)
                 continue
             result[backup.backup_id] = (backup, name)

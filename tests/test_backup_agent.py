@@ -1,6 +1,7 @@
 """Smoke tests for icloud_backup with a fake iCloud Drive (uses real pyicloud DriveNode)."""
 
 import asyncio
+import dataclasses
 import io
 import json
 import os
@@ -251,4 +252,39 @@ async def test_download_closed_when_consumer_stops_early():
         assert await anext(stream) == b"a"
         await stream.aclose()
         assert download.closed
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_listing_reads_folder_once():
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive = FakeDrive()
+        client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
+        entry = SimpleNamespace(runtime_data=client, title="t", entry_id="e1",
+                                async_start_reauth=lambda h: None)
+        agent = ICloudBackupAgent(hass, entry)
+
+        for i in range(5):
+            backup = dataclasses.replace(make_backup(4), backup_id=f"id{i}", name=f"Backup {i}")
+
+            async def open_stream():
+                async def gen():
+                    yield b"data"
+                return gen()
+
+            await agent.async_upload_backup(open_stream=open_stream, backup=backup)
+
+        listings = []
+        original = drive.get_node_data
+
+        def counting(node_id, share_id=None):
+            listings.append(node_id)
+            return original(node_id, share_id)
+
+        drive.get_node_data = counting
+        backups = await agent.async_list_backups()
+        assert sorted(b.backup_id for b in backups) == [f"id{i}" for i in range(5)]
+        # Root and backup folder, once each - not once per backup.
+        assert len(listings) == 2
         await hass.async_stop(force=True)

@@ -185,20 +185,20 @@ class ICloudBackupClient:
         with self._lock:
             self._folder()
 
-    def list_file_names(self) -> list[str]:
-        """Return the names of all files in the backup folder."""
-        with self._lock:
-            return list(self._files())
+    def read_files(self, suffix: str) -> dict[str, bytes]:
+        """Download all (small) files whose name ends with ``suffix``.
 
-    def read_file(self, name: str) -> bytes:
-        """Download a small file completely."""
+        The folder is listed once for all files instead of once per file.
+        """
         with self._lock:
-            node = self._files().get(name)
-            if node is None:
-                raise FileNotFoundError(name)
-            response = node.open()
-            response.raise_for_status()
-            return response.content
+            result: dict[str, bytes] = {}
+            for name, node in self._files().items():
+                if not name.endswith(suffix):
+                    continue
+                response = node.open()
+                response.raise_for_status()
+                result[name] = response.content
+            return result
 
     def open_download(self, name: str) -> FileDownload:
         """Start downloading a (large) file.
