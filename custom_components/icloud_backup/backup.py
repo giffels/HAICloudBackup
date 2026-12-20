@@ -181,6 +181,14 @@ class ICloudBackupAgent(BackupAgent):
 
             self._hass.loop.call_soon_threadsafe(_call)
 
+        # Before reading the stream: if this backup is already complete in
+        # iCloud Drive, there is no need to write gigabytes to disk.
+        if await self._prepare_target(backup, filename_tar, filename_meta):
+            _LOGGER.info(
+                "%s is already in iCloud Drive, not uploading it again", filename_tar
+            )
+            return
+
         fd, tmp_path = await self._hass.async_add_executor_job(
             make_temp_file, self._temp_dir, ".tar"
         )
@@ -193,13 +201,6 @@ class ICloudBackupAgent(BackupAgent):
             finally:
                 await self._hass.async_add_executor_job(tmp_file.close)
 
-            if await self._prepare_target(backup, filename_tar, filename_meta):
-                _LOGGER.info(
-                    "%s is already in iCloud Drive, not uploading it again",
-                    filename_tar,
-                )
-                return
-
             await self._hass.async_add_executor_job(
                 self._client.upload_file, tmp_path, filename_tar, _report
             )
@@ -210,9 +211,15 @@ class ICloudBackupAgent(BackupAgent):
         # The metadata file goes last: only then is the backup listed. If it
         # fails, remove the archive, which would otherwise stay in iCloud
         # Drive without Home Assistant knowing about it.
+        #
+        # Not on cancellation (BaseException): cancelling the await does not
+        # stop the worker thread, which may still create the metadata file
+        # after we checked for it - leaving metadata without an archive. A
+        # cancelled upload keeps its archive instead; it is either complete
+        # or removed by _prepare_target on the next upload of this backup.
         try:
             await self._upload_metadata(backup, filename_meta)
-        except BaseException:
+        except Exception:
             await self._remove_orphan(filename_tar, filename_meta)
             raise
         finally:
@@ -227,8 +234,11 @@ class ICloudBackupAgent(BackupAgent):
         under a new name ("... 2.tar") that we would never find again. So:
 
         - A complete earlier copy (archive and metadata of this backup) is
-          kept, and True is returned: there is nothing to upload. Backups
-          with the same ID have the same content.
+          kept, and True is returned: there is nothing to upload. It must
+          match in ID, encryption and size: Home Assistant encrypts or
+          decrypts a backup for a location, so the same ID can come in two
+          forms. A complete copy in the other form is not replaced either;
+          the upload fails instead, because deleting first could lose it.
         - Leftovers of an incomplete upload (archive without metadata or
           metadata without archive) are not a usable backup and are removed,
           metadata first, so that a half-removed copy is never listed.
@@ -241,15 +251,24 @@ class ICloudBackupAgent(BackupAgent):
         )
         if meta_raw is not None:
             try:
-                existing_id = json_loads_object(meta_raw).get("backup_id")
+                existing = json_loads_object(meta_raw)
             except ValueError:
-                existing_id = None
+                existing = {}
+            existing_id = existing.get("backup_id")
             if existing_id is not None and existing_id != backup.backup_id:
                 raise BackupAgentError(
                     f"{filename_meta} in iCloud Drive belongs to another backup"
                 )
             if has_tar and existing_id == backup.backup_id:
-                return True
+                if (
+                    existing.get("protected") == backup.protected
+                    and existing.get("size") == backup.size
+                ):
+                    return True
+                raise BackupAgentError(
+                    "iCloud Drive already has this backup with different "
+                    "encryption; delete it there first to upload it again"
+                )
             await self._hass.async_add_executor_job(
                 self._client.delete_file, filename_meta
             )

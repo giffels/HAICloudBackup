@@ -344,7 +344,14 @@ async def test_reupload_keeps_complete_copy_even_if_upload_would_fail():
         before = _folder_files(drive)
 
         client.upload_file = _failing_upload(client, lambda name: True)
-        await agent.async_upload_backup(open_stream=_stream_of(b"old!"), backup=make_backup(4))
+        opened = []
+
+        async def open_stream():
+            opened.append(True)
+            return await _stream_of(b"old!")()
+
+        await agent.async_upload_backup(open_stream=open_stream, backup=make_backup(4))
+        assert opened == []  # the stream was not even read
 
         assert _folder_files(drive) == before
         assert await _download(agent) == b"old!"
@@ -613,4 +620,71 @@ async def test_last_progress_report_is_not_throttled_when_sizes_differ():
                                         on_progress=lambda **kw: progress.append(kw["bytes_uploaded"]))
         await asyncio.sleep(0.05)
         assert progress[-1] == len(payload)
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_copy_with_other_encryption_is_kept():
+    from homeassistant.components.backup import BackupAgentError
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        await agent.async_upload_backup(open_stream=_stream_of(b"old!"), backup=make_backup(4))
+        before = _folder_files(drive)
+
+        encrypted = dataclasses.replace(make_backup(4), protected=True)
+        with pytest.raises(BackupAgentError, match="different encryption"):
+            await agent.async_upload_backup(open_stream=_stream_of(b"enc!"), backup=encrypted)
+
+        assert _folder_files(drive) == before
+        assert await _download(agent) == b"old!"
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_metadata_upload_keeps_archive():
+    import threading
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        original = client.upload_file
+        meta_started = threading.Event()
+        release = threading.Event()
+        worker_done = threading.Event()
+
+        def slow_metadata(local_path, remote_name, on_progress=None):
+            if not remote_name.endswith(".metadata.json"):
+                return original(local_path, remote_name, on_progress)
+            # Open the file before blocking, like the real upload does.
+            with open(local_path, "rb") as fh:
+                content = fh.read()
+            meta_started.set()
+            release.wait(5)
+            # The worker thread finishes after the task was cancelled.
+            with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                tmp.write(content)
+            try:
+                original(tmp.name, remote_name, on_progress)
+            finally:
+                os.remove(tmp.name)
+                worker_done.set()
+
+        client.upload_file = slow_metadata
+        task = hass.async_create_task(
+            agent.async_upload_backup(open_stream=_stream_of(b"data"), backup=make_backup(4))
+        )
+        while not meta_started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        while not worker_done.is_set():
+            await asyncio.sleep(0.01)
+
+        # Archive and metadata both arrived: a complete, restorable backup.
+        assert len(_folder_files(drive)) == 2
+        assert await _download(agent) == b"data"
         await hass.async_stop(force=True)
