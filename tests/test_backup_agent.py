@@ -189,3 +189,66 @@ def test_fallback_upload_without_private_helpers():
         client.upload_file(tmp.name, "b.tar")
     assert calls == [("b.tar", b"hello")]
     os.remove(tmp.name)
+
+
+class FakeDownload:
+    def __init__(self, chunks, error=None):
+        self.chunks = list(chunks)
+        self.error = error
+        self.closed = False
+
+    def read_chunk(self):
+        if self.chunks:
+            return self.chunks.pop(0)
+        if self.error:
+            raise self.error
+        return None
+
+    def close(self):
+        self.closed = True
+
+
+async def _agent_with_download(hass, download):
+    client = SimpleNamespace(open_download=lambda name: download)
+    entry = SimpleNamespace(runtime_data=client, title="t", entry_id="e1",
+                            async_start_reauth=lambda h: None)
+    agent = ICloudBackupAgent(hass, entry)
+
+    async def find(backup_id):
+        return make_backup(3), "meta"
+
+    agent._find_backup = find
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_download_error_while_streaming_is_translated_and_closed():
+    from requests.exceptions import ChunkedEncodingError
+
+    from homeassistant.components.backup import BackupAgentError
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        download = FakeDownload([b"abc"], error=ChunkedEncodingError("cut"))
+        agent = await _agent_with_download(hass, download)
+        stream = await agent.async_download_backup("abc123")
+        received = []
+        with pytest.raises(BackupAgentError):
+            async for chunk in stream:
+                received.append(chunk)
+        assert received == [b"abc"]
+        assert download.closed
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_download_closed_when_consumer_stops_early():
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        download = FakeDownload([b"a", b"b", b"c"])
+        agent = await _agent_with_download(hass, download)
+        stream = await agent.async_download_backup("abc123")
+        assert await anext(stream) == b"a"
+        await stream.aclose()
+        assert download.closed
+        await hass.async_stop(force=True)

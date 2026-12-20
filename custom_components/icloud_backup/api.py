@@ -16,6 +16,7 @@ import uuid
 
 from pyicloud import PyiCloudService
 from pyicloud.services.drive import DriveNode
+from requests import Response
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -123,6 +124,27 @@ class _MultipartBody:
         return data
 
 
+class FileDownload:
+    """A running download. Both methods block; call them in the executor."""
+
+    def __init__(self, response: Response) -> None:
+        self._response = response
+        self._chunks: Iterator[bytes] = response.iter_content(
+            chunk_size=DOWNLOAD_CHUNK_SIZE
+        )
+
+    def read_chunk(self) -> bytes | None:
+        """Return the next chunk, or None at the end of the file."""
+        for chunk in self._chunks:
+            if chunk:
+                return chunk
+        return None
+
+    def close(self) -> None:
+        """Release the connection, also if the download was not finished."""
+        self._response.close()
+
+
 class ICloudBackupClient:
     """Access to one backup folder in the root of iCloud Drive."""
 
@@ -178,19 +200,24 @@ class ICloudBackupClient:
             response.raise_for_status()
             return response.content
 
-    def iter_file(self, name: str) -> Iterator[bytes]:
-        """Return an iterator over the content of a (large) file.
+    def open_download(self, name: str) -> FileDownload:
+        """Start downloading a (large) file.
 
-        The iterator itself does blocking reads; call ``next()`` on it in the
-        executor.
+        Only the request itself runs under the lock: with ``stream=True`` it
+        returns after the headers, and pyicloud persists its session data at
+        that point. Reading the body does not touch pyicloud's state.
         """
         with self._lock:
             node = self._files().get(name)
             if node is None:
                 raise FileNotFoundError(name)
             response = node.open(stream=True)
+        try:
             response.raise_for_status()
-        return response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE)
+        except BaseException:
+            response.close()
+            raise
+        return FileDownload(response)
 
     def upload_file(
         self,

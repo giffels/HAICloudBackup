@@ -46,6 +46,7 @@ _AUTH_ERRORS = (
     PyiCloud2SARequiredException,
     PyiCloudAuthRequiredException,
 )
+_HANDLED_ERRORS = (PyiCloudException, RequestException, OSError)
 
 
 async def async_get_backup_agents(
@@ -87,21 +88,8 @@ def handle_backup_errors[_R, **P](
     async def wrapper(self: ICloudBackupAgent, *args: P.args, **kwargs: P.kwargs) -> _R:
         try:
             return await func(self, *args, **kwargs)
-        except (BackupAgentError, BackupNotFound):
-            raise
-        except _AUTH_ERRORS as err:
-            self.start_reauth()
-            raise BackupAgentError(
-                "iCloud login expired, please re-authenticate the integration"
-            ) from err
-        except PyiCloudAPIResponseException as err:
-            if getattr(err, "code", None) in (401, 403, 421, 450):
-                self.start_reauth()
-            _LOGGER.debug("iCloud API error in %s", func.__name__, exc_info=True)
-            raise BackupAgentError(f"iCloud Drive error: {err}") from err
-        except (PyiCloudException, RequestException, OSError) as err:
-            _LOGGER.debug("Error in %s", func.__name__, exc_info=True)
-            raise BackupAgentError(f"Backup operation failed: {err}") from err
+        except _HANDLED_ERRORS as err:
+            raise self.to_backup_error(err, func.__name__) from err
 
     return wrapper
 
@@ -132,6 +120,21 @@ class ICloudBackupAgent(BackupAgent):
     def start_reauth(self) -> None:
         """Ask the user to log in again."""
         self._entry.async_start_reauth(self._hass)
+
+    def to_backup_error(self, err: Exception, operation: str) -> BackupAgentError:
+        """Translate a pyicloud/requests/OS error; start reauth if needed."""
+        if isinstance(err, _AUTH_ERRORS):
+            self.start_reauth()
+            return BackupAgentError(
+                "iCloud login expired, please re-authenticate the integration"
+            )
+        if isinstance(err, PyiCloudAPIResponseException):
+            if getattr(err, "code", None) in (401, 403, 421, 450):
+                self.start_reauth()
+            _LOGGER.debug("iCloud API error in %s", operation, exc_info=err)
+            return BackupAgentError(f"iCloud Drive error: {err}")
+        _LOGGER.debug("Error in %s", operation, exc_info=err)
+        return BackupAgentError(f"Backup operation failed: {err}")
 
     def _invalidate_cache(self) -> None:
         self._cache_expiration = time()
@@ -211,23 +214,30 @@ class ICloudBackupAgent(BackupAgent):
         backup, _ = await self._find_backup(backup_id)
         filename_tar, _ = suggested_filenames(backup)
         try:
-            iterator = await self._hass.async_add_executor_job(
-                self._client.iter_file, filename_tar
+            download = await self._hass.async_add_executor_job(
+                self._client.open_download, filename_tar
             )
         except FileNotFoundError as err:
             raise BackupNotFound(f"Backup {backup_id} not found") from err
 
-        sentinel = object()
-
         async def _stream() -> AsyncIterator[bytes]:
-            while True:
-                chunk = await self._hass.async_add_executor_job(
-                    next, iterator, sentinel
-                )
-                if chunk is sentinel:
-                    return
-                if chunk:
+            # Errors while reading arrive here, after the decorator has
+            # returned, so they are translated here as well.
+            try:
+                while True:
+                    try:
+                        chunk = await self._hass.async_add_executor_job(
+                            download.read_chunk
+                        )
+                    except _HANDLED_ERRORS as err:
+                        raise self.to_backup_error(
+                            err, "async_download_backup"
+                        ) from err
+                    if chunk is None:
+                        return
                     yield chunk
+            finally:
+                await self._hass.async_add_executor_job(download.close)
 
         return _stream()
 
