@@ -16,6 +16,7 @@ import uuid
 
 from pyicloud import PyiCloudService
 from pyicloud.services.drive import DriveNode
+import requests
 from requests import Response
 
 _LOGGER = logging.getLogger(__name__)
@@ -124,6 +125,21 @@ class _MultipartBody:
         return data
 
 
+def _post_unpersisted(session: Any, url: str, **kwargs: Any) -> Response:
+    """POST without pyicloud's per-request bookkeeping.
+
+    pyicloud's session rewrites its session and cookie files after every
+    request, without locking. The upload body is sent outside our lock, so
+    going through pyicloud here could write those files at the same time as
+    another thread and corrupt them, which would cost a new 2FA login.
+    ``requests.Session.request`` sends with the same cookies, headers and
+    connection pool, but skips that bookkeeping.
+    """
+    if isinstance(session, requests.Session):
+        return requests.Session.request(session, "POST", url, **kwargs)
+    return session.post(url, **kwargs)
+
+
 class FileDownload:
     """A running download. Both methods block; call them in the executor."""
 
@@ -227,26 +243,22 @@ class ICloudBackupClient:
     ) -> None:
         """Upload a local file into the backup folder."""
         size = os.path.getsize(local_path)
-        with self._lock:
-            folder = self._folder()
-            drive = self.service.drive
-            reader = _NamedReader(local_path, remote_name)
-            try:
-                if not self._upload_streaming(
-                    drive, folder, reader, remote_name, size, on_progress
-                ):
-                    # Fallback: pyicloud's own upload (keeps the file in memory).
-                    reader.seek(0)
-                    folder.upload(reader)
-                    if on_progress:
-                        on_progress(size)
-            finally:
-                reader.close()
+        reader = _NamedReader(local_path, remote_name)
+        try:
+            if self._upload_streaming(reader, remote_name, size, on_progress):
+                return
+            # Fallback: pyicloud's own upload (keeps the file in memory and
+            # holds the lock for the whole transfer).
+            with self._lock:
+                reader.seek(0)
+                self._folder().upload(reader)
+            if on_progress:
+                on_progress(size)
+        finally:
+            reader.close()
 
     def _upload_streaming(
         self,
-        drive: Any,
-        folder: DriveNode,
         reader: _NamedReader,
         remote_name: str,
         size: int,
@@ -257,29 +269,39 @@ class ICloudBackupClient:
         This re-implements ``DriveService.send_file`` around pyicloud's two
         private helpers. If those ever change, we return False and the caller
         falls back to the public (in-memory) upload.
-        """
-        get_url = getattr(drive, "_get_upload_contentws_url", None)
-        update = getattr(drive, "_update_contentws", None)
-        if get_url is None or update is None:
-            return False
 
-        zone = folder.data["zone"]
-        folder_id = folder.data["docwsid"]
-        try:
-            document_id, content_url = get_url(reader, zone)
-        except TypeError:
-            _LOGGER.debug("pyicloud upload helpers changed, using fallback")
-            return False
+        Only the short requests before and after the transfer run under the
+        lock. The transfer itself can take many minutes and must not block
+        listing or deleting backups in the meantime.
+        """
+        with self._lock:
+            drive = self.service.drive
+            get_url = getattr(drive, "_get_upload_contentws_url", None)
+            update = getattr(drive, "_update_contentws", None)
+            if get_url is None or update is None:
+                return False
+            folder = self._folder()
+            zone = folder.data["zone"]
+            folder_id = folder.data["docwsid"]
+            try:
+                document_id, content_url = get_url(reader, zone)
+            except TypeError:
+                _LOGGER.debug("pyicloud upload helpers changed, using fallback")
+                return False
 
         reader.seek(0)
         body = _MultipartBody(reader, remote_name, remote_name, size, on_progress)
-        response = drive.session.post(
+        response = _post_unpersisted(
+            drive.session,
             content_url,
             data=body,
             headers={"Content-Type": body.content_type},
         )
         drive._raise_if_error(response)  # noqa: SLF001
-        update(folder_id, response.json()["singleFile"], document_id, reader, zone)
+        file_info = response.json()["singleFile"]
+
+        with self._lock:
+            update(folder_id, file_info, document_id, reader, zone)
         return True
 
     def delete_file(self, name: str) -> None:

@@ -348,3 +348,61 @@ async def test_failed_metadata_upload_removes_archive():
         assert _folder_files(drive) == []
         assert await agent.async_list_backups() == []
         await hass.async_stop(force=True)
+
+
+def test_lock_is_free_while_upload_body_is_sent():
+    import threading
+
+    drive = FakeDrive()
+    client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
+    lock_free = []
+    original_post = drive.session.post
+
+    def post(url, data=None, headers=None, **kw):
+        def probe():
+            if client._lock.acquire(blocking=False):
+                client._lock.release()
+                lock_free.append(True)
+            else:
+                lock_free.append(False)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+        return original_post(url, data=data, headers=headers, **kw)
+
+    drive.session.post = post
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(b"payload")
+    try:
+        client.upload_file(tmp.name, "b.tar")
+    finally:
+        os.remove(tmp.name)
+    assert lock_free == [True]
+    assert "b" in [drive.nodes[i]["name"] for i in drive.nodes]
+
+
+def test_upload_body_bypasses_pyicloud_request_bookkeeping():
+    import requests
+    import requests_mock
+
+    class BookkeepingSession(requests.Session):
+        """Stands in for PyiCloudSession, which persists files in request()."""
+
+        def request(self, *args, **kwargs):
+            raise AssertionError("upload body must not go through request()")
+
+    session = BookkeepingSession()
+    adapter = requests_mock.Adapter()
+    adapter.register_uri("POST", "https://upload/1", json={"ok": True})
+    session.mount("https://", adapter)
+    session.cookies.set("X-APPLE-WEBAUTH-TOKEN", "t")
+
+    body = api._MultipartBody(io.BytesIO(b"abc"), "f", "f.tar", 3)
+    response = api._post_unpersisted(
+        session, "https://upload/1", data=body, headers={"Content-Type": body.content_type}
+    )
+    assert response.json() == {"ok": True}
+    sent = adapter.last_request
+    assert "X-APPLE-WEBAUTH-TOKEN=t" in sent.headers["Cookie"]
+    assert sent.headers["Content-Type"].startswith("multipart/form-data")
