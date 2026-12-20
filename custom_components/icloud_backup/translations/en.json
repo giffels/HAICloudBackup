@@ -1,0 +1,40 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "iCloud Drive Backup",
+        "description": "Log in with your Apple Account. Backups are stored in a folder in the root of your iCloud Drive.",
+        "data": {
+          "username": "Apple Account (email)",
+          "password": "Password",
+          "folder": "Folder in iCloud Drive"
+        }
+      },
+      "verification_code": {
+        "title": "Verification code",
+        "description": "Enter the 6-digit code that Apple just showed on one of your trusted devices.",
+        "data": {
+          "verification_code": "Verification code"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Log in again",
+        "description": "The iCloud login for {username} has expired. Enter your password; you may then be asked for a new verification code.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Apple Account or password is wrong.",
+      "cannot_connect": "Could not connect to iCloud.",
+      "invalid_code": "The verification code is wrong or has expired."
+    },
+    "abort": {
+      "already_configured": "This Apple Account is already set up.",
+      "reauth_successful": "Logged in again successfully.",
+      "two_step_not_supported": "Your Apple Account uses the old two-step verification. Please switch to two-factor authentication.",
+      "drive_not_available": "iCloud Drive is not reachable. Check that iCloud Drive is turned on and that 'Access iCloud Data on the Web' is enabled (required with Advanced Data Protection)."
+    }
+  }
+}

@@ -1,0 +1,191 @@
+"""Smoke tests for icloud_backup with a fake iCloud Drive (uses real pyicloud DriveNode)."""
+
+import asyncio
+import io
+import json
+import os
+import sys
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from requests import Response
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from pyicloud.services.drive import DriveNode  # noqa: E402
+
+from homeassistant.components.backup import AgentBackup, BackupNotFound  # noqa: E402
+from homeassistant.core import HomeAssistant  # noqa: E402
+
+from custom_components.icloud_backup import api  # noqa: E402
+from custom_components.icloud_backup.backup import ICloudBackupAgent  # noqa: E402
+
+ROOT = "FOLDER::com.apple.CloudDocs::root"
+
+
+class FakeSession:
+    def __init__(self, drive):
+        self.drive = drive
+        self.max_read = 0
+
+    def post(self, url, data=None, headers=None, **kw):
+        # Read the body like http.client would, in blocks.
+        body = b""
+        while True:
+            block = data.read(65536)
+            if not block:
+                break
+            self.max_read = max(self.max_read, len(block))
+            body += block
+        assert len(body) == len(data)
+        boundary = headers["Content-Type"].split("boundary=")[1].encode()
+        part = body.split(b"--" + boundary)[1]
+        content = part.split(b"\r\n\r\n", 1)[1][:-2]
+        self.drive.uploaded[url] = content
+        r = Response()
+        r.status_code = 200
+        r._content = json.dumps(
+            {"singleFile": {"fileChecksum": "x", "wrappingKey": "y",
+                            "referenceChecksum": "z", "size": len(content),
+                            "receipt": "r", "url": url}}
+        ).encode()
+        return r
+
+
+class FakeDrive:
+    def __init__(self):
+        self.nodes = {ROOT: {"drivewsid": ROOT, "docwsid": "root", "zone": "com.apple.CloudDocs",
+                             "type": "FOLDER", "name": "", "items": []}}
+        self.contents = {}
+        self.uploaded = {}
+        self.session = FakeSession(self)
+        self.counter = 0
+
+    @property
+    def root(self):
+        return DriveNode(self, dict(self.nodes[ROOT]))
+
+    def get_node_data(self, node_id, share_id=None):
+        n = self.nodes[node_id]
+        import copy
+        return copy.deepcopy({**n, "items": [{k: v for k, v in self.nodes[c].items() if k != "items"} for c in n["items"]]})
+
+    def create_folders(self, parent, name):
+        self.counter += 1
+        fid = f"FOLDER::com.apple.CloudDocs::f{self.counter}"
+        self.nodes[fid] = {"drivewsid": fid, "docwsid": f"f{self.counter}", "zone": "com.apple.CloudDocs",
+                           "type": "FOLDER", "name": name, "etag": "e", "items": []}
+        self.nodes[parent]["items"].append(fid)
+
+    def _get_upload_contentws_url(self, file_object, zone="com.apple.CloudDocs"):
+        assert "/" not in file_object.name
+        self.counter += 1
+        return f"doc{self.counter}", f"https://upload/{self.counter}"
+
+    def _update_contentws(self, folder_id, info, document_id, file_object, zone="x", **kw):
+        name = os.path.basename(file_object.name)
+        base, ext = name.rsplit(".", 1)
+        fid = f"FILE::com.apple.CloudDocs::{document_id}"
+        self.contents[fid] = self.uploaded[info["url"]]
+        self.nodes[fid] = {"drivewsid": fid, "docwsid": document_id, "zone": zone, "type": "FILE",
+                           "name": base, "extension": ext, "etag": "e", "size": len(self.contents[fid])}
+        parent = next(k for k, v in self.nodes.items() if v.get("docwsid") == folder_id)
+        self.nodes[parent]["items"].append(fid)
+
+    def _raise_if_error(self, r):
+        assert r.ok
+
+    def get_file(self, file_id, zone="x", **kw):
+        fid = f"FILE::com.apple.CloudDocs::{file_id}"
+        r = Response()
+        r.status_code = 200
+        r.raw = io.BytesIO(self.contents[fid])
+        if not kw.get("stream"):
+            r._content = self.contents[fid]
+        return r
+
+    def delete_items(self, node_id, etag):
+        for n in self.nodes.values():
+            if node_id in n.get("items", []):
+                n["items"].remove(node_id)
+        del self.nodes[node_id]
+
+
+def make_backup(size):
+    return AgentBackup(
+        addons=[], backup_id="abc123", date="2026-12-21T03:00:00+01:00", database_included=True,
+        extra_metadata={}, folders=[], homeassistant_included=True, homeassistant_version="2026.2.3",
+        name="Automatic backup 2026.2.3", protected=False, size=size,
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_roundtrip():
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive = FakeDrive()
+        service = SimpleNamespace(drive=drive)
+        client = api.ICloudBackupClient(service, "Home Assistant Backups")
+        await hass.async_add_executor_job(client.ensure_folder)
+        await hass.async_add_executor_job(client.ensure_folder)  # idempotent
+        assert len(drive.nodes[ROOT]["items"]) == 1
+
+        reauth = []
+        entry = SimpleNamespace(runtime_data=client, title="iCloud Drive (a@b.c)", entry_id="e1",
+                                async_start_reauth=lambda h: reauth.append(1))
+        agent = ICloudBackupAgent(hass, entry)
+
+        payload = os.urandom(3 * 1024 * 1024 + 17)
+        backup = make_backup(len(payload))
+
+        async def open_stream():
+            async def gen():
+                for i in range(0, len(payload), 100_000):
+                    yield payload[i:i + 100_000]
+            return gen()
+
+        progress = []
+        await agent.async_upload_backup(open_stream=open_stream, backup=backup,
+                                        on_progress=lambda **kw: progress.append(kw["bytes_uploaded"]))
+        await asyncio.sleep(0.1)
+        assert progress and progress[-1] > len(payload)
+        assert drive.session.max_read <= 65536  # streamed, not one big read
+
+        backups = await agent.async_list_backups()
+        assert [b.backup_id for b in backups] == ["abc123"]
+        assert (await agent.async_get_backup("abc123")).size == len(payload)
+
+        stream = await agent.async_download_backup("abc123")
+        data = b"".join([c async for c in stream])
+        assert data == payload
+
+        with pytest.raises(BackupNotFound):
+            await agent.async_get_backup("nope")
+
+        await agent.async_delete_backup("abc123")
+        assert await agent.async_list_backups() == []
+        folder = drive.nodes[drive.nodes[ROOT]["items"][0]]
+        assert folder["items"] == []
+        assert not reauth
+        await hass.async_stop(force=True)
+
+
+def test_fallback_upload_without_private_helpers():
+    drive = FakeDrive()
+    calls = []
+
+    class Folder:
+        data = {"zone": "z", "docwsid": "d"}
+
+        def upload(self, f):
+            calls.append((f.name, f.read()))
+
+    client = api.ICloudBackupClient(SimpleNamespace(drive=SimpleNamespace(session=None)), "x")
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(b"hello")
+    with patch.object(client, "_folder", return_value=Folder()):
+        client.upload_file(tmp.name, "b.tar")
+    assert calls == [("b.tar", b"hello")]
+    os.remove(tmp.name)

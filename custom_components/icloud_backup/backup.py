@@ -1,0 +1,311 @@
+"""Backup platform: stores Home Assistant backups in iCloud Drive."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable, Coroutine
+from functools import wraps
+import logging
+import os
+import tempfile
+from time import time
+from typing import TYPE_CHECKING, Any, Concatenate
+
+from pyicloud.exceptions import (
+    PyiCloud2FARequiredException,
+    PyiCloud2SARequiredException,
+    PyiCloudAPIResponseException,
+    PyiCloudAuthRequiredException,
+    PyiCloudException,
+    PyiCloudFailedLoginException,
+)
+from requests.exceptions import RequestException
+
+from homeassistant.components.backup import (
+    AgentBackup,
+    BackupAgent,
+    BackupAgentError,
+    BackupNotFound,
+    suggested_filename,
+)
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.json import json_dumps
+from homeassistant.util.json import json_loads_object
+
+from .const import DATA_BACKUP_AGENT_LISTENERS, DOMAIN
+
+if TYPE_CHECKING:
+    from . import ICloudBackupConfigEntry
+
+_LOGGER = logging.getLogger(__name__)
+
+CACHE_TTL = 300
+METADATA_SUFFIX = ".metadata.json"
+_AUTH_ERRORS = (
+    PyiCloudFailedLoginException,
+    PyiCloud2FARequiredException,
+    PyiCloud2SARequiredException,
+    PyiCloudAuthRequiredException,
+)
+
+
+async def async_get_backup_agents(
+    hass: HomeAssistant,
+    **kwargs: Any,
+) -> list[BackupAgent]:
+    """Return one backup agent per loaded config entry."""
+    entries: list[ICloudBackupConfigEntry] = hass.config_entries.async_loaded_entries(
+        DOMAIN
+    )
+    return [ICloudBackupAgent(hass, entry) for entry in entries]
+
+
+@callback
+def async_register_backup_agents_listener(
+    hass: HomeAssistant,
+    *,
+    listener: Callable[[], None],
+    **kwargs: Any,
+) -> Callable[[], None]:
+    """Register a listener to be called when agents are added or removed."""
+    hass.data.setdefault(DATA_BACKUP_AGENT_LISTENERS, []).append(listener)
+
+    @callback
+    def remove_listener() -> None:
+        hass.data[DATA_BACKUP_AGENT_LISTENERS].remove(listener)
+        if not hass.data[DATA_BACKUP_AGENT_LISTENERS]:
+            del hass.data[DATA_BACKUP_AGENT_LISTENERS]
+
+    return remove_listener
+
+
+def handle_backup_errors[_R, **P](
+    func: Callable[Concatenate[ICloudBackupAgent, P], Coroutine[Any, Any, _R]],
+) -> Callable[Concatenate[ICloudBackupAgent, P], Coroutine[Any, Any, _R]]:
+    """Translate pyicloud/requests errors into BackupAgentError."""
+
+    @wraps(func)
+    async def wrapper(self: ICloudBackupAgent, *args: P.args, **kwargs: P.kwargs) -> _R:
+        try:
+            return await func(self, *args, **kwargs)
+        except (BackupAgentError, BackupNotFound):
+            raise
+        except _AUTH_ERRORS as err:
+            self.start_reauth()
+            raise BackupAgentError(
+                "iCloud login expired, please re-authenticate the integration"
+            ) from err
+        except PyiCloudAPIResponseException as err:
+            if getattr(err, "code", None) in (401, 403, 421, 450):
+                self.start_reauth()
+            _LOGGER.debug("iCloud API error in %s", func.__name__, exc_info=True)
+            raise BackupAgentError(f"iCloud Drive error: {err}") from err
+        except (PyiCloudException, RequestException, OSError) as err:
+            _LOGGER.debug("Error in %s", func.__name__, exc_info=True)
+            raise BackupAgentError(f"Backup operation failed: {err}") from err
+
+    return wrapper
+
+
+def suggested_filenames(backup: AgentBackup) -> tuple[str, str]:
+    """Return the file names for the backup archive and its metadata."""
+    base_name = suggested_filename(backup).rsplit(".", 1)[0]
+    return f"{base_name}.tar", f"{base_name}{METADATA_SUFFIX}"
+
+
+class ICloudBackupAgent(BackupAgent):
+    """Backup agent that stores backups in an iCloud Drive folder."""
+
+    domain = DOMAIN
+
+    def __init__(self, hass: HomeAssistant, entry: ICloudBackupConfigEntry) -> None:
+        """Initialize the agent."""
+        super().__init__()
+        self._hass = hass
+        self._entry = entry
+        self._client = entry.runtime_data
+        self.name = entry.title
+        self.unique_id = entry.entry_id
+        self._cache: dict[str, tuple[AgentBackup, str]] = {}
+        self._cache_expiration = time()
+
+    @callback
+    def start_reauth(self) -> None:
+        """Ask the user to log in again."""
+        self._entry.async_start_reauth(self._hass)
+
+    def _invalidate_cache(self) -> None:
+        self._cache_expiration = time()
+
+    # ------------------------------------------------------------------ upload
+
+    @handle_backup_errors
+    async def async_upload_backup(
+        self,
+        *,
+        open_stream: Callable[[], Coroutine[Any, Any, AsyncIterator[bytes]]],
+        backup: AgentBackup,
+        **kwargs: Any,
+    ) -> None:
+        """Upload a backup.
+
+        The stream is first written to a temporary file because Apple needs
+        the exact size and a seekable file for the upload.
+        """
+        filename_tar, filename_meta = suggested_filenames(backup)
+        on_progress: Callable[..., None] | None = kwargs.get("on_progress")
+
+        def _report(sent: int) -> None:
+            if on_progress is None:
+                return
+
+            def _call() -> None:
+                try:
+                    on_progress(bytes_uploaded=sent)
+                except Exception:  # noqa: BLE001 - progress is best effort
+                    _LOGGER.debug("Progress callback failed", exc_info=True)
+
+            self._hass.loop.call_soon_threadsafe(_call)
+
+        fd, tmp_path = await self._hass.async_add_executor_job(
+            tempfile.mkstemp, ".tar", "icloud_backup_"
+        )
+        try:
+            tmp_file = os.fdopen(fd, "wb")
+            try:
+                stream = await open_stream()
+                async for chunk in stream:
+                    await self._hass.async_add_executor_job(tmp_file.write, chunk)
+            finally:
+                await self._hass.async_add_executor_job(tmp_file.close)
+
+            await self._hass.async_add_executor_job(
+                self._client.upload_file, tmp_path, filename_tar, _report
+            )
+            _LOGGER.debug("Uploaded %s to iCloud Drive", filename_tar)
+        finally:
+            await self._hass.async_add_executor_job(_remove_quietly, tmp_path)
+
+        meta_fd, meta_path = await self._hass.async_add_executor_job(
+            tempfile.mkstemp, METADATA_SUFFIX, "icloud_backup_"
+        )
+        try:
+            payload = json_dumps(backup.as_dict()).encode()
+            await self._hass.async_add_executor_job(_write_and_close, meta_fd, payload)
+            await self._hass.async_add_executor_job(
+                self._client.upload_file, meta_path, filename_meta, None
+            )
+        finally:
+            await self._hass.async_add_executor_job(_remove_quietly, meta_path)
+
+        self._invalidate_cache()
+
+    # ---------------------------------------------------------------- download
+
+    @handle_backup_errors
+    async def async_download_backup(
+        self,
+        backup_id: str,
+        **kwargs: Any,
+    ) -> AsyncIterator[bytes]:
+        """Download a backup file."""
+        backup, _ = await self._find_backup(backup_id)
+        filename_tar, _ = suggested_filenames(backup)
+        try:
+            iterator = await self._hass.async_add_executor_job(
+                self._client.iter_file, filename_tar
+            )
+        except FileNotFoundError as err:
+            raise BackupNotFound(f"Backup {backup_id} not found") from err
+
+        sentinel = object()
+
+        async def _stream() -> AsyncIterator[bytes]:
+            while True:
+                chunk = await self._hass.async_add_executor_job(
+                    next, iterator, sentinel
+                )
+                if chunk is sentinel:
+                    return
+                if chunk:
+                    yield chunk
+
+        return _stream()
+
+    # ------------------------------------------------------------------ delete
+
+    @handle_backup_errors
+    async def async_delete_backup(
+        self,
+        backup_id: str,
+        **kwargs: Any,
+    ) -> None:
+        """Delete a backup and its metadata file."""
+        backup, meta_name = await self._find_backup(backup_id)
+        filename_tar, _ = suggested_filenames(backup)
+        await self._hass.async_add_executor_job(self._client.delete_file, filename_tar)
+        await self._hass.async_add_executor_job(self._client.delete_file, meta_name)
+        _LOGGER.debug("Deleted %s from iCloud Drive", filename_tar)
+        self._invalidate_cache()
+
+    # -------------------------------------------------------------------- list
+
+    @handle_backup_errors
+    async def async_list_backups(self, **kwargs: Any) -> list[AgentBackup]:
+        """List all backups in the iCloud Drive folder."""
+        return [backup for backup, _ in (await self._list_cached()).values()]
+
+    @handle_backup_errors
+    async def async_get_backup(
+        self,
+        backup_id: str,
+        **kwargs: Any,
+    ) -> AgentBackup:
+        """Return one backup."""
+        backup, _ = await self._find_backup(backup_id)
+        return backup
+
+    async def _list_cached(self) -> dict[str, tuple[AgentBackup, str]]:
+        """Read all metadata files, cached for CACHE_TTL seconds."""
+        if time() <= self._cache_expiration:
+            return self._cache
+
+        names = await self._hass.async_add_executor_job(self._client.list_file_names)
+        result: dict[str, tuple[AgentBackup, str]] = {}
+        for name in names:
+            if not name.endswith(METADATA_SUFFIX):
+                continue
+            try:
+                raw = await self._hass.async_add_executor_job(
+                    self._client.read_file, name
+                )
+                backup = AgentBackup.from_dict(json_loads_object(raw))
+            except (ValueError, KeyError, TypeError, FileNotFoundError):
+                _LOGGER.warning("Ignoring unreadable metadata file %s", name, exc_info=True)
+                continue
+            result[backup.backup_id] = (backup, name)
+
+        self._cache = result
+        self._cache_expiration = time() + CACHE_TTL
+        return result
+
+    async def _find_backup(self, backup_id: str) -> tuple[AgentBackup, str]:
+        backups = await self._list_cached()
+        if backup_id not in backups:
+            # The cache might be stale, look once more.
+            self._invalidate_cache()
+            backups = await self._list_cached()
+        if found := backups.get(backup_id):
+            return found
+        raise BackupNotFound(f"Backup {backup_id} not found")
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def _write_and_close(fd: int, payload: bytes) -> None:
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload)

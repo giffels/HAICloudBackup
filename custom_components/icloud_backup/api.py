@@ -1,0 +1,263 @@
+"""Blocking wrapper around pyicloud's iCloud Drive service.
+
+Everything in this module does network I/O with ``requests`` and must be run
+in the executor (``hass.async_add_executor_job``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+import io
+import logging
+import os
+import threading
+from typing import IO, Any
+import uuid
+
+from pyicloud import PyiCloudService
+from pyicloud.services.drive import DriveNode
+
+_LOGGER = logging.getLogger(__name__)
+
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+def create_service(username: str, password: str, session_dir: str) -> PyiCloudService:
+    """Log in to iCloud (blocking).
+
+    The session cookies are stored in ``session_dir`` so that a session that
+    was trusted with a 2FA code stays trusted across restarts.
+    """
+    return PyiCloudService(username, password, cookie_directory=session_dir)
+
+
+def needs_verification(service: PyiCloudService) -> bool:
+    """Return True if Apple asks for a 2FA/2SA code before we may continue."""
+    return bool(service.requires_2fa or service.requires_2sa)
+
+
+class _NamedReader(io.RawIOBase):
+    """Read-only view of a local file that reports a different file name.
+
+    pyicloud sends ``file_object.name`` to Apple as the file name, so the
+    temporary file needs to pretend to be called like the backup.
+    """
+
+    def __init__(self, path: str, name: str) -> None:
+        super().__init__()
+        self._fh = open(path, "rb")  # noqa: SIM115 - closed in close()
+        self.name = name
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        return self._fh.read(size)
+
+    def readinto(self, buffer: Any) -> int:
+        return self._fh.readinto(buffer)
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._fh.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def close(self) -> None:
+        self._fh.close()
+        super().close()
+
+
+class _MultipartBody:
+    """multipart/form-data body that streams a file from disk.
+
+    ``requests`` builds multipart bodies in memory, which is not an option for
+    backups of several gigabytes on a Raspberry Pi. This object is handed to
+    ``requests`` as ``data=`` and read piece by piece while sending.
+    """
+
+    def __init__(
+        self,
+        file_object: IO[bytes],
+        field_name: str,
+        filename: str,
+        size: int,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> None:
+        boundary = uuid.uuid4().hex
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        head = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; '
+            f'filename="{filename}"\r\n\r\n'
+        ).encode()
+        tail = f"\r\n--{boundary}--\r\n".encode()
+        self._parts: list[IO[bytes]] = [io.BytesIO(head), file_object, io.BytesIO(tail)]
+        self._length = len(head) + size + len(tail)
+        self._index = 0
+        self._sent = 0
+        self._on_progress = on_progress
+
+    def __len__(self) -> int:
+        return self._length
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = self._length
+        chunks: list[bytes] = []
+        remaining = size
+        while remaining > 0 and self._index < len(self._parts):
+            chunk = self._parts[self._index].read(remaining)
+            if not chunk:
+                self._index += 1
+                continue
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        self._sent += len(data)
+        if self._on_progress and data:
+            self._on_progress(self._sent)
+        return data
+
+
+class ICloudBackupClient:
+    """Access to one backup folder in the root of iCloud Drive."""
+
+    def __init__(self, service: PyiCloudService, folder_name: str) -> None:
+        self.service = service
+        self.folder_name = folder_name
+        # requests sessions and pyicloud's node caches are not thread safe.
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------------ helpers
+
+    def _folder(self) -> DriveNode:
+        """Return the backup folder, creating it if necessary."""
+        drive = self.service.drive
+        root = drive.root
+        for child in root.get_children(force=True):
+            if child.name == self.folder_name and child.type == "folder":
+                return child
+        _LOGGER.debug("Creating iCloud Drive folder %s", self.folder_name)
+        root.mkdir(self.folder_name)
+        for child in root.get_children(force=True):
+            if child.name == self.folder_name and child.type == "folder":
+                return child
+        raise FileNotFoundError(f"Could not create iCloud Drive folder {self.folder_name}")
+
+    def _files(self) -> dict[str, DriveNode]:
+        folder = self._folder()
+        return {
+            child.name: child
+            for child in folder.get_children(force=True)
+            if child.type == "file"
+        }
+
+    # --------------------------------------------------------------- public API
+
+    def ensure_folder(self) -> None:
+        """Make sure the backup folder exists (also checks Drive access)."""
+        with self._lock:
+            self._folder()
+
+    def list_file_names(self) -> list[str]:
+        """Return the names of all files in the backup folder."""
+        with self._lock:
+            return list(self._files())
+
+    def read_file(self, name: str) -> bytes:
+        """Download a small file completely."""
+        with self._lock:
+            node = self._files().get(name)
+            if node is None:
+                raise FileNotFoundError(name)
+            response = node.open()
+            response.raise_for_status()
+            return response.content
+
+    def iter_file(self, name: str) -> Iterator[bytes]:
+        """Return an iterator over the content of a (large) file.
+
+        The iterator itself does blocking reads; call ``next()`` on it in the
+        executor.
+        """
+        with self._lock:
+            node = self._files().get(name)
+            if node is None:
+                raise FileNotFoundError(name)
+            response = node.open(stream=True)
+            response.raise_for_status()
+        return response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE)
+
+    def upload_file(
+        self,
+        local_path: str,
+        remote_name: str,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> None:
+        """Upload a local file into the backup folder."""
+        size = os.path.getsize(local_path)
+        with self._lock:
+            folder = self._folder()
+            drive = self.service.drive
+            reader = _NamedReader(local_path, remote_name)
+            try:
+                if not self._upload_streaming(
+                    drive, folder, reader, remote_name, size, on_progress
+                ):
+                    # Fallback: pyicloud's own upload (keeps the file in memory).
+                    reader.seek(0)
+                    folder.upload(reader)
+                    if on_progress:
+                        on_progress(size)
+            finally:
+                reader.close()
+
+    def _upload_streaming(
+        self,
+        drive: Any,
+        folder: DriveNode,
+        reader: _NamedReader,
+        remote_name: str,
+        size: int,
+        on_progress: Callable[[int], None] | None,
+    ) -> bool:
+        """Upload with a streamed request body.
+
+        This re-implements ``DriveService.send_file`` around pyicloud's two
+        private helpers. If those ever change, we return False and the caller
+        falls back to the public (in-memory) upload.
+        """
+        get_url = getattr(drive, "_get_upload_contentws_url", None)
+        update = getattr(drive, "_update_contentws", None)
+        if get_url is None or update is None:
+            return False
+
+        zone = folder.data["zone"]
+        folder_id = folder.data["docwsid"]
+        try:
+            document_id, content_url = get_url(reader, zone)
+        except TypeError:
+            _LOGGER.debug("pyicloud upload helpers changed, using fallback")
+            return False
+
+        reader.seek(0)
+        body = _MultipartBody(reader, remote_name, remote_name, size, on_progress)
+        response = drive.session.post(
+            content_url,
+            data=body,
+            headers={"Content-Type": body.content_type},
+        )
+        drive._raise_if_error(response)  # noqa: SLF001
+        update(folder_id, response.json()["singleFile"], document_id, reader, zone)
+        return True
+
+    def delete_file(self, name: str) -> None:
+        """Delete a file from the backup folder (if it exists)."""
+        with self._lock:
+            node = self._files().get(name)
+            if node is not None:
+                node.delete()

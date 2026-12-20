@@ -1,0 +1,40 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "iCloud Drive Backup",
+        "description": "Melde dich mit deinem Apple Account an. Die Backups landen in einem Ordner im Hauptverzeichnis deines iCloud Drive.",
+        "data": {
+          "username": "Apple Account (E-Mail)",
+          "password": "Passwort",
+          "folder": "Ordner in iCloud Drive"
+        }
+      },
+      "verification_code": {
+        "title": "Bestätigungscode",
+        "description": "Gib den 6-stelligen Code ein, den Apple gerade auf einem deiner vertrauenswürdigen Geräte anzeigt.",
+        "data": {
+          "verification_code": "Bestätigungscode"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Erneut anmelden",
+        "description": "Die iCloud-Anmeldung für {username} ist abgelaufen. Gib dein Passwort ein; danach wirst du eventuell nach einem neuen Bestätigungscode gefragt.",
+        "data": {
+          "password": "Passwort"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Apple Account oder Passwort ist falsch.",
+      "cannot_connect": "Keine Verbindung zu iCloud möglich.",
+      "invalid_code": "Der Bestätigungscode ist falsch oder abgelaufen."
+    },
+    "abort": {
+      "already_configured": "Dieser Apple Account ist bereits eingerichtet.",
+      "reauth_successful": "Erneute Anmeldung erfolgreich.",
+      "two_step_not_supported": "Dein Apple Account nutzt noch die alte zweistufige Bestätigung. Bitte stelle auf Zwei-Faktor-Authentifizierung um.",
+      "drive_not_available": "iCloud Drive ist nicht erreichbar. Prüfe, ob iCloud Drive aktiviert ist und ob „Auf iCloud-Daten im Web zugreifen“ eingeschaltet ist (nötig bei erweitertem Datenschutz)."
+    }
+  }
+}

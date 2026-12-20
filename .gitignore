@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Test / tools
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors / local
+.vscode/
+.idea/
+.DS_Store
+.claude/
+
+# Release artifacts
+*.zip
