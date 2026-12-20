@@ -14,9 +14,8 @@ Custom Integration, die **iCloud Drive als Backup-Speicherort** in Home Assistan
 ## Installation
 
 ### Über HACS (benutzerdefiniertes Repository)
-1. Lege dieses Verzeichnis als GitHub-Repository an. Passe davor in `manifest.json` die Felder `documentation` und `issue_tracker` an.
-2. HACS → ⋮ → *Benutzerdefinierte Repositories* → URL eintragen, Typ *Integration*.
-3. „iCloud Drive Backup“ installieren und Home Assistant neu starten.
+1. HACS → ⋮ → *Benutzerdefinierte Repositories* → `https://github.com/giffels/HAICloudBackup` eintragen, Typ *Integration*.
+2. „iCloud Drive Backup“ installieren und Home Assistant neu starten.
 
 ### Manuell
 1. Den Ordner `custom_components/icloud_backup` nach `/config/custom_components/icloud_backup` kopieren (z. B. mit dem Add-on „File editor“, „Samba share“ oder „Advanced SSH“).
@@ -53,7 +52,18 @@ logger:
 
 ## Tests
 
+Die Integration ist mit pyicloud 2.7.0 (die Version, die die offizielle Apple-iCloud-Integration festlegt) und 2026.10.1 getestet. Die Upload-Funktion nutzt interne Funktionen von pyicloud; deshalb ist die Version in `manifest.json` nach oben begrenzt. Vor dem Anheben der Grenze die Tests mit der neuen Version laufen lassen.
+
 ```bash
-pip install pytest-homeassistant-custom-component pyicloud
-pytest tests
+uv venv --python 3.14 .venv
+uv pip install --python .venv/bin/python pytest-homeassistant-custom-component pyicloud
+# Mit den von Home Assistant festgelegten Versionen neu installieren:
+uv pip install --python .venv/bin/python \
+  -c .venv/lib/python3.14/site-packages/homeassistant/package_constraints.txt \
+  pytest-homeassistant-custom-component pyicloud
+.venv/bin/pytest tests
 ```
+
+Der zweite Installationsschritt ist nötig: `pytest-homeassistant-custom-component` legt eine Home-Assistant-Version fest, aber nicht deren übrige Abhängigkeiten. Ohne die Constraints aus `package_constraints.txt` landen zu neue Pakete in der Umgebung (z. B. `habluetooth`), und alle Tests brechen schon beim Setup ab.
+
+Home Assistant gibt die Python-Version vor; nimm die, die die installierte Home-Assistant-Version verlangt (derzeit 3.14).

@@ -1,14 +1,14 @@
 {
   "domain": "icloud_backup",
   "name": "iCloud Drive Backup",
-  "codeowners": [],
+  "codeowners": ["@giffels"],
   "config_flow": true,
   "dependencies": ["backup"],
-  "documentation": "https://github.com/your-github-name/ha-icloud-backup",
+  "documentation": "https://github.com/giffels/HAICloudBackup",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/your-github-name/ha-icloud-backup/issues",
+  "issue_tracker": "https://github.com/giffels/HAICloudBackup/issues",
   "loggers": ["pyicloud"],
-  "requirements": ["pyicloud>=2.3.0"],
+  "requirements": ["pyicloud>=2.7.0,<2027"],
   "version": "0.1.0"
 }
