@@ -21,7 +21,10 @@ from homeassistant.components.backup import AgentBackup, BackupNotFound  # noqa:
 from homeassistant.core import HomeAssistant  # noqa: E402
 
 from custom_components.icloud_backup import api  # noqa: E402
-from custom_components.icloud_backup.backup import ICloudBackupAgent  # noqa: E402
+from custom_components.icloud_backup.backup import (  # noqa: E402
+    ICloudBackupAgent,
+    suggested_filenames,
+)
 
 ROOT = "FOLDER::com.apple.CloudDocs::root"
 
@@ -316,17 +319,116 @@ def _folder_files(drive):
     )
 
 
+def _failing_upload(client, when):
+    original = client.upload_file
+
+    def upload(local_path, remote_name, on_progress=None):
+        if when(remote_name):
+            raise OSError("network gone")
+        return original(local_path, remote_name, on_progress)
+
+    return upload
+
+
+async def _download(agent, backup_id="abc123"):
+    stream = await agent.async_download_backup(backup_id)
+    return b"".join([c async for c in stream])
+
+
 @pytest.mark.asyncio
-async def test_reupload_replaces_earlier_copy():
+async def test_reupload_keeps_complete_copy_even_if_upload_would_fail():
     with tempfile.TemporaryDirectory() as cfg:
         hass = HomeAssistant(cfg)
-        drive, _, agent = await _agent_on_fake_drive(hass)
+        drive, client, agent = await _agent_on_fake_drive(hass)
         await agent.async_upload_backup(open_stream=_stream_of(b"old!"), backup=make_backup(4))
+        before = _folder_files(drive)
+
+        client.upload_file = _failing_upload(client, lambda name: True)
+        await agent.async_upload_backup(open_stream=_stream_of(b"old!"), backup=make_backup(4))
+
+        assert _folder_files(drive) == before
+        assert await _download(agent) == b"old!"
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_incomplete_earlier_upload_is_replaced():
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        archive, _ = suggested_filenames(make_backup(4))
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(b"part")
+        client.upload_file(tmp.name, archive)  # archive without metadata
+        os.remove(tmp.name)
+
         await agent.async_upload_backup(open_stream=_stream_of(b"new!"), backup=make_backup(4))
 
-        assert len(_folder_files(drive)) == 2  # one archive, one metadata file
-        stream = await agent.async_download_backup("abc123")
-        assert b"".join([c async for c in stream]) == b"new!"
+        assert len(_folder_files(drive)) == 2
+        assert await _download(agent) == b"new!"
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_upload_after_incomplete_copy_leaves_nothing_listed():
+    from homeassistant.components.backup import BackupAgentError
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        _, meta = suggested_filenames(make_backup(4))
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(json.dumps(make_backup(4).as_dict()).encode())
+        client.upload_file(tmp.name, meta)  # metadata without archive
+        os.remove(tmp.name)
+
+        client.upload_file = _failing_upload(client, lambda name: name.endswith(".tar"))
+        with pytest.raises(BackupAgentError):
+            await agent.async_upload_backup(open_stream=_stream_of(b"new!"), backup=make_backup(4))
+        assert await agent.async_list_backups() == []
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_metadata_of_another_backup_is_not_deleted():
+    from homeassistant.components.backup import BackupAgentError
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        _, meta = suggested_filenames(make_backup(4))
+        other = dataclasses.replace(make_backup(4), backup_id="other")
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(json.dumps(other.as_dict()).encode())
+        client.upload_file(tmp.name, meta)
+        os.remove(tmp.name)
+
+        with pytest.raises(BackupAgentError):
+            await agent.async_upload_backup(open_stream=_stream_of(b"new!"), backup=make_backup(4))
+        assert _folder_files(drive) == [meta]
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_archive_kept_when_metadata_arrived_despite_error():
+    from homeassistant.components.backup import BackupAgentError
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        original = client.upload_file
+
+        def stored_but_reply_lost(local_path, remote_name, on_progress=None):
+            original(local_path, remote_name, on_progress)
+            if remote_name.endswith(".metadata.json"):
+                raise OSError("reply timed out")
+
+        client.upload_file = stored_but_reply_lost
+        with pytest.raises(BackupAgentError):
+            await agent.async_upload_backup(open_stream=_stream_of(b"data"), backup=make_backup(4))
+
+        assert len(_folder_files(drive)) == 2
+        assert await _download(agent) == b"data"
         await hass.async_stop(force=True)
 
 
@@ -385,9 +487,11 @@ def test_lock_is_free_while_upload_body_is_sent():
     assert "b" in [drive.nodes[i]["name"] for i in drive.nodes]
 
 
-def test_upload_body_bypasses_pyicloud_request_bookkeeping():
+def test_upload_body_bypasses_shared_session_state():
+    import http.client
+
     import requests
-    import requests_mock
+    from requests.adapters import BaseAdapter
 
     class BookkeepingSession(requests.Session):
         """Stands in for PyiCloudSession, which persists files in request()."""
@@ -395,20 +499,51 @@ def test_upload_body_bypasses_pyicloud_request_bookkeeping():
         def request(self, *args, **kwargs):
             raise AssertionError("upload body must not go through request()")
 
+    class SetCookieAdapter(BaseAdapter):
+        """Answers like the upload server would if it set a cookie."""
+
+        def __init__(self):
+            super().__init__()
+            self.last_request = None
+            self.closed = False
+
+        def send(self, request, **kwargs):
+            body = request.body
+            while body.read(65536):
+                pass
+            self.last_request = request
+            msg = http.client.HTTPMessage()
+            msg["Set-Cookie"] = "FROM_UPLOAD=1; Path=/"
+            response = Response()
+            response.status_code = 200
+            response._content = b'{"ok": true}'
+            response.url = request.url
+            response.request = request
+            # requests reads Set-Cookie for the session's jar from here.
+            response.raw = SimpleNamespace(_original_response=SimpleNamespace(msg=msg))
+            return response
+
+        def close(self):
+            self.closed = True
+
     session = BookkeepingSession()
-    adapter = requests_mock.Adapter()
-    adapter.register_uri("POST", "https://upload/1", json={"ok": True})
+    adapter = SetCookieAdapter()
     session.mount("https://", adapter)
     session.cookies.set("X-APPLE-WEBAUTH-TOKEN", "t")
 
     body = api._MultipartBody(io.BytesIO(b"abc"), "f", "f.tar", 3)
-    response = api._post_unpersisted(
-        session, "https://upload/1", data=body, headers={"Content-Type": body.content_type}
+    upload = api._isolated_session(session)
+    response = api._post_isolated(
+        upload, session, "https://upload/1", data=body, headers={"Content-Type": body.content_type}
     )
     assert response.json() == {"ok": True}
     sent = adapter.last_request
     assert "X-APPLE-WEBAUTH-TOKEN=t" in sent.headers["Cookie"]
     assert sent.headers["Content-Type"].startswith("multipart/form-data")
+    # Cookies from the reply must not reach the shared (pyicloud) cookie jar,
+    # and the shared adapter must be neither closed nor removed.
+    assert "FROM_UPLOAD" not in session.cookies
+    assert session.adapters["https://"] is adapter and not adapter.closed
 
 
 @pytest.mark.asyncio
@@ -452,3 +587,30 @@ def test_remove_stale_temp_files():
         assert sorted(os.listdir(d)) == ["abc123.tar", "icloud_backup_new.tar"]
 
     remove_stale_temp_files("/nonexistent/icloud_backup_test")  # no error
+    with tempfile.NamedTemporaryFile() as not_a_dir:
+        remove_stale_temp_files(not_a_dir.name)  # NotADirectoryError is logged, not raised
+
+
+def test_progress_reports_file_bytes_and_total():
+    reports = []
+    body = api._MultipartBody(io.BytesIO(b"x" * 1000), "f", "f.tar", 1000,
+                              on_progress=lambda sent, total: reports.append((sent, total)))
+    while body.read(300):
+        pass
+    assert reports[-1] == (1000, 1000)
+    assert all(total == 1000 and 0 <= sent <= 1000 for sent, total in reports)
+
+
+@pytest.mark.asyncio
+async def test_last_progress_report_is_not_throttled_when_sizes_differ():
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        progress = []
+        payload = os.urandom(300_000)  # several 64 KiB blocks, sent within one second
+        # backup.size is larger than what the stream delivers
+        await agent.async_upload_backup(open_stream=_stream_of(payload), backup=make_backup(10**6),
+                                        on_progress=lambda **kw: progress.append(kw["bytes_uploaded"]))
+        await asyncio.sleep(0.05)
+        assert progress[-1] == len(payload)
+        await hass.async_stop(force=True)

@@ -162,14 +162,14 @@ class ICloudBackupAgent(BackupAgent):
 
         last_report = 0.0
 
-        def _report(sent: int) -> None:
+        def _report(sent: int, total: int) -> None:
             # Runs in the executor for every block that is sent; only pass
-            # on a value every PROGRESS_INTERVAL seconds.
+            # on a value every PROGRESS_INTERVAL seconds, and always the last.
             nonlocal last_report
             if on_progress is None:
                 return
             now = monotonic()
-            if now - last_report < PROGRESS_INTERVAL and sent < backup.size:
+            if now - last_report < PROGRESS_INTERVAL and sent < total:
                 return
             last_report = now
 
@@ -193,18 +193,12 @@ class ICloudBackupAgent(BackupAgent):
             finally:
                 await self._hass.async_add_executor_job(tmp_file.close)
 
-            # iCloud does not overwrite: a file with an existing name is
-            # stored under a new name ("... 2.tar"), which we would never
-            # find again. Remove an earlier copy of this backup first, the
-            # metadata before the archive, so that a half-removed copy is
-            # never listed.
-            self._invalidate_cache()
-            await self._hass.async_add_executor_job(
-                self._client.delete_file, filename_meta
-            )
-            await self._hass.async_add_executor_job(
-                self._client.delete_file, filename_tar
-            )
+            if await self._prepare_target(backup, filename_tar, filename_meta):
+                _LOGGER.info(
+                    "%s is already in iCloud Drive, not uploading it again",
+                    filename_tar,
+                )
+                return
 
             await self._hass.async_add_executor_job(
                 self._client.upload_file, tmp_path, filename_tar, _report
@@ -219,10 +213,52 @@ class ICloudBackupAgent(BackupAgent):
         try:
             await self._upload_metadata(backup, filename_meta)
         except BaseException:
-            await self._remove_orphan(filename_tar)
+            await self._remove_orphan(filename_tar, filename_meta)
             raise
         finally:
             self._invalidate_cache()
+
+    async def _prepare_target(
+        self, backup: AgentBackup, filename_tar: str, filename_meta: str
+    ) -> bool:
+        """Deal with files left from an earlier upload of this backup.
+
+        iCloud never overwrites: an upload to an existing name is stored
+        under a new name ("... 2.tar") that we would never find again. So:
+
+        - A complete earlier copy (archive and metadata of this backup) is
+          kept, and True is returned: there is nothing to upload. Backups
+          with the same ID have the same content.
+        - Leftovers of an incomplete upload (archive without metadata or
+          metadata without archive) are not a usable backup and are removed,
+          metadata first, so that a half-removed copy is never listed.
+
+        Nothing complete is deleted before the new copy is in place.
+        """
+        self._invalidate_cache()
+        has_tar, meta_raw = await self._hass.async_add_executor_job(
+            self._client.get_copy, filename_tar, filename_meta
+        )
+        if meta_raw is not None:
+            try:
+                existing_id = json_loads_object(meta_raw).get("backup_id")
+            except ValueError:
+                existing_id = None
+            if existing_id is not None and existing_id != backup.backup_id:
+                raise BackupAgentError(
+                    f"{filename_meta} in iCloud Drive belongs to another backup"
+                )
+            if has_tar and existing_id == backup.backup_id:
+                return True
+            await self._hass.async_add_executor_job(
+                self._client.delete_file, filename_meta
+            )
+        if has_tar:
+            _LOGGER.debug("Removing incomplete earlier upload %s", filename_tar)
+            await self._hass.async_add_executor_job(
+                self._client.delete_file, filename_tar
+            )
+        return False
 
     async def _upload_metadata(self, backup: AgentBackup, filename_meta: str) -> None:
         meta_fd, meta_path = await self._hass.async_add_executor_job(
@@ -237,9 +273,21 @@ class ICloudBackupAgent(BackupAgent):
         finally:
             await self._hass.async_add_executor_job(_remove_quietly, meta_path)
 
-    async def _remove_orphan(self, filename_tar: str) -> None:
-        """Best effort: delete an archive whose metadata upload failed."""
+    async def _remove_orphan(self, filename_tar: str, filename_meta: str) -> None:
+        """Best effort: delete an archive whose metadata upload failed.
+
+        The metadata upload has two requests. If iCloud stored the file but
+        the reply to the second one was lost, the backup is complete; so the
+        archive is only deleted if the metadata file is really missing.
+        If that cannot be checked, the archive is kept.
+        """
         try:
+            _, meta_raw = await self._hass.async_add_executor_job(
+                self._client.get_copy, filename_tar, filename_meta
+            )
+            if meta_raw is not None:
+                _LOGGER.debug("%s arrived after all, keeping the archive", filename_meta)
+                return
             await self._hass.async_add_executor_job(
                 self._client.delete_file, filename_tar
             )

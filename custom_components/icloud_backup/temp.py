@@ -28,12 +28,16 @@ def remove_stale_temp_files(temp_dir: str, max_age: float = STALE_TEMP_AGE) -> N
         entries = list(os.scandir(temp_dir))
     except FileNotFoundError:
         return
+    except OSError:
+        # Best effort: never let the cleanup stop the integration from loading.
+        _LOGGER.warning("Could not look for leftover files in %s", temp_dir, exc_info=True)
+        return
     cutoff = time.time() - max_age
     for entry in entries:
-        if not entry.name.startswith(TEMP_PREFIX) or not entry.is_file():
+        if not entry.name.startswith(TEMP_PREFIX):
             continue
         try:
-            if entry.stat().st_mtime < cutoff:
+            if entry.is_file() and entry.stat().st_mtime < cutoff:
                 os.remove(entry.path)
                 _LOGGER.info("Removed leftover temporary file %s", entry.path)
         except OSError:

@@ -6,6 +6,7 @@ in the executor (``hass.async_add_executor_job``).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 import io
 import logging
@@ -18,6 +19,8 @@ from pyicloud import PyiCloudService
 from pyicloud.services.drive import DriveNode
 import requests
 from requests import Response
+from requests.cookies import RequestsCookieJar
+from requests.structures import CaseInsensitiveDict
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,7 +90,7 @@ class _MultipartBody:
         field_name: str,
         filename: str,
         size: int,
-        on_progress: Callable[[int], None] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> None:
         boundary = uuid.uuid4().hex
         self.content_type = f"multipart/form-data; boundary={boundary}"
@@ -124,23 +127,56 @@ class _MultipartBody:
         self._sent += len(data)
         if self._on_progress and data:
             # Report bytes of the file, without the multipart framing.
-            self._on_progress(min(max(self._sent - self._head_length, 0), self._size))
+            sent = min(max(self._sent - self._head_length, 0), self._size)
+            self._on_progress(sent, self._size)
         return data
 
 
-def _post_unpersisted(session: Any, url: str, **kwargs: Any) -> Response:
-    """POST without pyicloud's per-request bookkeeping.
+def _isolated_session(session: Any) -> requests.Session | None:
+    """Return a session for the upload body that shares no mutable state.
 
-    pyicloud's session rewrites its session and cookie files after every
-    request, without locking. The upload body is sent outside our lock, so
-    going through pyicloud here could write those files at the same time as
-    another thread and corrupt them, which would cost a new 2FA login.
-    ``requests.Session.request`` sends with the same cookies, headers and
-    connection pool, but skips that bookkeeping.
+    Call this under the client lock: it copies the shared session's headers
+    and cookies, which other threads change while they use pyicloud.
+
+    The upload body is sent outside the lock. Going through pyicloud's
+    session would rewrite its session and cookie files while another thread
+    may be doing the same, and even plain ``requests`` would add cookies from
+    the reply to the shared cookie jar while another thread saves it.
+
+    The new session has copies of the headers and cookies and shares the
+    transport adapters (connection pool and TLS settings), which are safe to
+    use from several threads. Cookies the upload server might set are
+    dropped; it is a content server, not the login service.
+
+    Returns None for a session that is not a ``requests.Session``.
     """
-    if isinstance(session, requests.Session):
-        return requests.Session.request(session, "POST", url, **kwargs)
-    return session.post(url, **kwargs)
+    if not isinstance(session, requests.Session):
+        return None
+    upload = requests.Session()
+    upload.headers = CaseInsensitiveDict(session.headers)
+    upload.cookies = RequestsCookieJar()
+    upload.cookies.update(session.cookies)
+    upload.auth = session.auth
+    upload.proxies = dict(session.proxies)
+    upload.verify = session.verify
+    upload.cert = session.cert
+    upload.trust_env = session.trust_env
+    upload.adapters = session.adapters
+    return upload
+
+
+def _post_isolated(
+    upload: requests.Session | None, session: Any, url: str, **kwargs: Any
+) -> Response:
+    """POST through ``upload`` (from _isolated_session), then release it."""
+    if upload is None:
+        return session.post(url, **kwargs)
+    try:
+        return upload.request("POST", url, **kwargs)
+    finally:
+        # The adapters belong to the shared session: detach, do not close.
+        upload.adapters = OrderedDict()
+        upload.close()
 
 
 class FileDownload:
@@ -219,6 +255,22 @@ class ICloudBackupClient:
                 result[name] = response.content
             return result
 
+    def get_copy(self, archive: str, metadata: str) -> tuple[bool, bytes | None]:
+        """Return whether ``archive`` exists and the content of ``metadata``.
+
+        Both are looked up in a single listing of the folder. The metadata
+        content is None if that file does not exist.
+        """
+        with self._lock:
+            files = self._files()
+            meta_node = files.get(metadata)
+            content: bytes | None = None
+            if meta_node is not None:
+                response = meta_node.open()
+                response.raise_for_status()
+                content = response.content
+            return archive in files, content
+
     def open_download(self, name: str) -> FileDownload:
         """Start downloading a (large) file.
 
@@ -242,9 +294,12 @@ class ICloudBackupClient:
         self,
         local_path: str,
         remote_name: str,
-        on_progress: Callable[[int], None] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> None:
-        """Upload a local file into the backup folder."""
+        """Upload a local file into the backup folder.
+
+        ``on_progress(sent, total)`` gets the bytes of the file sent so far.
+        """
         size = os.path.getsize(local_path)
         reader = _NamedReader(local_path, remote_name)
         try:
@@ -256,7 +311,7 @@ class ICloudBackupClient:
                 reader.seek(0)
                 self._folder().upload(reader)
             if on_progress:
-                on_progress(size)
+                on_progress(size, size)
         finally:
             reader.close()
 
@@ -265,7 +320,7 @@ class ICloudBackupClient:
         reader: _NamedReader,
         remote_name: str,
         size: int,
-        on_progress: Callable[[int], None] | None,
+        on_progress: Callable[[int, int], None] | None,
     ) -> bool:
         """Upload with a streamed request body.
 
@@ -291,10 +346,12 @@ class ICloudBackupClient:
             except TypeError:
                 _LOGGER.debug("pyicloud upload helpers changed, using fallback")
                 return False
+            upload_session = _isolated_session(drive.session)
 
         reader.seek(0)
         body = _MultipartBody(reader, remote_name, remote_name, size, on_progress)
-        response = _post_unpersisted(
+        response = _post_isolated(
+            upload_session,
             drive.session,
             content_url,
             data=body,
