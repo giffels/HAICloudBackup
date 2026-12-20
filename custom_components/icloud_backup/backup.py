@@ -443,9 +443,9 @@ class _UploadGuard:
     await does not stop them, and they may still create or delete files in
     iCloud Drive. A new upload that decided on a folder listing taken in the
     meantime could end up with "... 2" duplicates or a listed backup without
-    an archive. The new upload fails instead of waiting: the upload body has
-    timeouts (api.UPLOAD_TIMEOUT), but pyicloud's own requests have none, so
-    a stalled one of those could keep a thread busy until restart.
+    an archive. The new upload fails instead of waiting: every request has
+    a timeout (api.UPLOAD_TIMEOUT, api.DEFAULT_TIMEOUT), but those limit a
+    stall, not the total time, so the old threads may take long to finish.
 
     The count per key is: 1 for the upload task itself, plus 1 per
     iCloud job submitted to the executor and not yet finished.

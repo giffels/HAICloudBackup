@@ -18,7 +18,8 @@ import uuid
 from pyicloud import PyiCloudService
 from pyicloud.services.drive import DriveNode
 import requests
-from requests import Response
+from requests import PreparedRequest, Response
+from requests.adapters import HTTPAdapter
 from requests.cookies import RequestsCookieJar
 from requests.structures import CaseInsensitiveDict
 from urllib3.fields import format_multipart_header_param
@@ -35,14 +36,68 @@ DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 # backup job and every later upload of that backup.
 UPLOAD_TIMEOUT = (30, 300)
 
+# Default timeouts for every other request (login, listing, metadata,
+# delete, download): (connect/send, reply). Neither requests nor pyicloud
+# sets one, so a stalled connection would block a worker thread - mostly
+# while holding the client lock - until Home Assistant restarts. Like
+# UPLOAD_TIMEOUT these limit a stall, not the total duration: a large
+# download that keeps receiving data is not cut off.
+DEFAULT_TIMEOUT = (30, 120)
+
+
+class _DefaultTimeoutAdapter(HTTPAdapter):
+    """HTTPAdapter that uses ``timeout`` for requests that do not set one."""
+
+    def __init__(self, timeout: tuple[float, float]) -> None:
+        super().__init__()
+        self.default_timeout = timeout
+
+    def send(  # type: ignore[override]
+        self, request: PreparedRequest, *args: Any, **kwargs: Any
+    ) -> Response:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self.default_timeout
+        return super().send(request, *args, **kwargs)
+
+
+def install_default_timeout(session: requests.Session) -> None:
+    """Give every request of ``session`` a timeout unless it sets its own.
+
+    Replaces the session's transport adapters. pyicloud mounts none of its
+    own (it uses requests' default HTTPAdapter), so nothing is lost.
+    """
+    for prefix in ("https://", "http://"):
+        old = session.adapters.get(prefix)
+        if old is not None and type(old) is not HTTPAdapter:
+            # Someone mounted a special adapter; keep it rather than lose
+            # its settings.
+            _LOGGER.warning(
+                "Not adding a default timeout for %s: unexpected adapter %s",
+                prefix,
+                type(old).__name__,
+            )
+            continue
+        session.mount(prefix, _DefaultTimeoutAdapter(DEFAULT_TIMEOUT))
+        if old is not None:
+            old.close()
+
 
 def create_service(username: str, password: str, session_dir: str) -> PyiCloudService:
     """Log in to iCloud (blocking).
 
     The session cookies are stored in ``session_dir`` so that a session that
     was trusted with a 2FA code stays trusted across restarts.
+
+    The service is created without logging in, so that the default timeout
+    is in place before the first request; then it logs in, as the
+    constructor would have done.
     """
-    return PyiCloudService(username, password, cookie_directory=session_dir)
+    service = PyiCloudService(
+        username, password, cookie_directory=session_dir, authenticate=False
+    )
+    install_default_timeout(service.session)
+    service.authenticate(pause_2fa=False)
+    return service
 
 
 def needs_verification(service: PyiCloudService) -> bool:
