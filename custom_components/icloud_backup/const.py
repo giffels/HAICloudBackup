@@ -18,6 +18,14 @@ DEFAULT_FOLDER: Final = "Home Assistant Backups"
 # so the 2FA-trusted session survives restarts.
 SESSION_DIR: Final = "icloud_backup"
 
+# Folder (below /config) for the temporary copy of a backup during upload.
+# Home Assistant uses it for its own temporary backups and excludes
+# tmp_backups/*.tar from backups. Unlike /tmp it is never a RAM disk.
+TEMP_DIR: Final = "tmp_backups"
+TEMP_PREFIX: Final = "icloud_backup_"
+# Temporary files older than this are left over from a crash or restart.
+STALE_TEMP_AGE: Final = 24 * 3600
+
 DATA_BACKUP_AGENT_LISTENERS: HassKey[list[Callable[[], None]]] = HassKey(
     f"{DOMAIN}.backup_agent_listeners"
 )

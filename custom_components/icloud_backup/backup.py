@@ -6,8 +6,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from functools import wraps
 import logging
 import os
-import tempfile
-from time import time
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Concatenate
 
 from pyicloud.exceptions import (
@@ -31,7 +30,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.json import json_dumps
 from homeassistant.util.json import json_loads_object
 
-from .const import DATA_BACKUP_AGENT_LISTENERS, DOMAIN
+from .const import DATA_BACKUP_AGENT_LISTENERS, DOMAIN, TEMP_DIR
+from .temp import make_temp_file
 
 if TYPE_CHECKING:
     from . import ICloudBackupConfigEntry
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 CACHE_TTL = 300
+# Report upload progress at most this often (seconds).
+PROGRESS_INTERVAL = 1.0
 METADATA_SUFFIX = ".metadata.json"
 _AUTH_ERRORS = (
     PyiCloudFailedLoginException,
@@ -115,6 +117,7 @@ class ICloudBackupAgent(BackupAgent):
         self.unique_id = entry.entry_id
         self._cache: dict[str, tuple[AgentBackup, str]] = {}
         self._cache_expiration = time()
+        self._temp_dir = hass.config.path(TEMP_DIR)
 
     @callback
     def start_reauth(self) -> None:
@@ -151,15 +154,24 @@ class ICloudBackupAgent(BackupAgent):
     ) -> None:
         """Upload a backup.
 
-        The stream is first written to a temporary file because Apple needs
-        the exact size and a seekable file for the upload.
+        The stream is first written to a temporary file in /config/tmp_backups
+        because Apple needs the exact size and a seekable file for the upload.
         """
         filename_tar, filename_meta = suggested_filenames(backup)
         on_progress: Callable[..., None] | None = kwargs.get("on_progress")
 
+        last_report = 0.0
+
         def _report(sent: int) -> None:
+            # Runs in the executor for every block that is sent; only pass
+            # on a value every PROGRESS_INTERVAL seconds.
+            nonlocal last_report
             if on_progress is None:
                 return
+            now = monotonic()
+            if now - last_report < PROGRESS_INTERVAL and sent < backup.size:
+                return
+            last_report = now
 
             def _call() -> None:
                 try:
@@ -170,7 +182,7 @@ class ICloudBackupAgent(BackupAgent):
             self._hass.loop.call_soon_threadsafe(_call)
 
         fd, tmp_path = await self._hass.async_add_executor_job(
-            tempfile.mkstemp, ".tar", "icloud_backup_"
+            make_temp_file, self._temp_dir, ".tar"
         )
         try:
             tmp_file = os.fdopen(fd, "wb")
@@ -214,7 +226,7 @@ class ICloudBackupAgent(BackupAgent):
 
     async def _upload_metadata(self, backup: AgentBackup, filename_meta: str) -> None:
         meta_fd, meta_path = await self._hass.async_add_executor_job(
-            tempfile.mkstemp, METADATA_SUFFIX, "icloud_backup_"
+            make_temp_file, self._temp_dir, METADATA_SUFFIX
         )
         try:
             payload = json_dumps(backup.as_dict()).encode()

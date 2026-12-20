@@ -20,7 +20,14 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.storage import STORAGE_DIR
 
 from .api import ICloudBackupClient, create_service, needs_verification
-from .const import CONF_FOLDER, DATA_BACKUP_AGENT_LISTENERS, DEFAULT_FOLDER, SESSION_DIR
+from .const import (
+    CONF_FOLDER,
+    DATA_BACKUP_AGENT_LISTENERS,
+    DEFAULT_FOLDER,
+    SESSION_DIR,
+    TEMP_DIR,
+)
+from .temp import remove_stale_temp_files
 
 type ICloudBackupConfigEntry = ConfigEntry[ICloudBackupClient]
 
@@ -62,6 +69,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ICloudBackupConfigEntry)
         raise ConfigEntryNotReady(f"Could not access iCloud Drive: {err}") from err
 
     entry.runtime_data = client
+
+    await hass.async_add_executor_job(
+        remove_stale_temp_files, hass.config.path(TEMP_DIR)
+    )
 
     @callback
     def _notify_backup_listeners() -> None:

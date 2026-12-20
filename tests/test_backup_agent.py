@@ -151,7 +151,10 @@ async def test_agent_roundtrip():
         await agent.async_upload_backup(open_stream=open_stream, backup=backup,
                                         on_progress=lambda **kw: progress.append(kw["bytes_uploaded"]))
         await asyncio.sleep(0.1)
-        assert progress and progress[-1] > len(payload)
+        # File bytes (no multipart overhead), throttled: first block and the end.
+        assert progress[-1] == len(payload)
+        assert all(0 < p <= len(payload) for p in progress)
+        assert len(progress) <= 3
         assert drive.session.max_read <= 65536  # streamed, not one big read
 
         backups = await agent.async_list_backups()
@@ -406,3 +409,46 @@ def test_upload_body_bypasses_pyicloud_request_bookkeeping():
     sent = adapter.last_request
     assert "X-APPLE-WEBAUTH-TOKEN=t" in sent.headers["Cookie"]
     assert sent.headers["Content-Type"].startswith("multipart/form-data")
+
+
+@pytest.mark.asyncio
+async def test_temp_file_lives_in_tmp_backups_and_is_removed():
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        seen = []
+        original = client.upload_file
+
+        def recording(local_path, remote_name, on_progress=None):
+            seen.append(os.path.dirname(local_path))
+            assert os.path.exists(local_path)
+            return original(local_path, remote_name, on_progress)
+
+        client.upload_file = recording
+        await agent.async_upload_backup(open_stream=_stream_of(b"data"), backup=make_backup(4))
+
+        temp_dir = os.path.join(cfg, "tmp_backups")
+        assert seen == [temp_dir, temp_dir]  # archive and metadata
+        assert os.listdir(temp_dir) == []
+        await hass.async_stop(force=True)
+
+
+def test_remove_stale_temp_files():
+    import time
+
+    from custom_components.icloud_backup.temp import remove_stale_temp_files
+
+    with tempfile.TemporaryDirectory() as d:
+        old_ours = os.path.join(d, "icloud_backup_old.tar")
+        new_ours = os.path.join(d, "icloud_backup_new.tar")
+        old_foreign = os.path.join(d, "abc123.tar")  # Home Assistant's own
+        for path in (old_ours, new_ours, old_foreign):
+            open(path, "wb").close()
+        two_days_ago = time.time() - 2 * 24 * 3600
+        os.utime(old_ours, (two_days_ago, two_days_ago))
+        os.utime(old_foreign, (two_days_ago, two_days_ago))
+
+        remove_stale_temp_files(d)
+        assert sorted(os.listdir(d)) == ["abc123.tar", "icloud_backup_new.tar"]
+
+    remove_stale_temp_files("/nonexistent/icloud_backup_test")  # no error

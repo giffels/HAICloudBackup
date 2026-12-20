@@ -98,6 +98,8 @@ class _MultipartBody:
         ).encode()
         tail = f"\r\n--{boundary}--\r\n".encode()
         self._parts: list[IO[bytes]] = [io.BytesIO(head), file_object, io.BytesIO(tail)]
+        self._head_length = len(head)
+        self._size = size
         self._length = len(head) + size + len(tail)
         self._index = 0
         self._sent = 0
@@ -121,7 +123,8 @@ class _MultipartBody:
         data = b"".join(chunks)
         self._sent += len(data)
         if self._on_progress and data:
-            self._on_progress(self._sent)
+            # Report bytes of the file, without the multipart framing.
+            self._on_progress(min(max(self._sent - self._head_length, 0), self._size))
         return data
 
 

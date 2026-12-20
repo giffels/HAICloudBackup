@@ -34,7 +34,7 @@ Die Backups landen als `…tar` plus eine kleine `…metadata.json` im gewählte
 ## Gut zu wissen
 
 - **Neuer Code nötig:** Apple lässt vertrauenswürdige Web-Sitzungen nach einigen Wochen bis Monaten ablaufen. Dann erscheint in Home Assistant eine Reparatur-Meldung „Erneut anmelden“. Passwort und neuen Code eingeben, fertig. Bis dahin schlagen Uploads nach iCloud fehl, lokale Backups laufen aber weiter.
-- **Zwischenspeicher:** Vor dem Upload schreibt die Integration das Backup in eine temporäre Datei, weil Apple die genaue Größe vorab braucht. Kurzzeitig wird also zusätzlicher Speicherplatz in Größe eines Backups benötigt.
+- **Zwischenspeicher:** Vor dem Upload schreibt die Integration das Backup in eine temporäre Datei, weil Apple die genaue Größe vorab braucht. Kurzzeitig wird also zusätzlicher Speicherplatz in Größe eines Backups benötigt, und zwar in `/config/tmp_backups` (derselbe Ordner, den Home Assistant für seine eigenen temporären Backups nutzt, nicht `/tmp`). Reste nach einem Absturz werden beim nächsten Start nach 24 Stunden entfernt.
 - **Speicherbedarf beim Upload:** Die Datei wird gestreamt und nicht komplett in den Arbeitsspeicher geladen. Damit geht das auch auf einem Raspberry Pi.
 - **Verschlüsselung:** Home Assistant verschlüsselt Backups standardmäßig. Bewahre den Notfall-Schlüssel (Emergency Kit) gut auf.
 - **Gelöschte Backups:** Was Home Assistant wegen der Aufbewahrungsregel löscht, wird auch in iCloud Drive gelöscht. Schau beim ersten Mal unter „Zuletzt gelöscht“ nach, ob es dort noch Speicher belegt.
