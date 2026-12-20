@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Coroutine
 from functools import wraps
 import logging
@@ -30,7 +31,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.json import json_dumps
 from homeassistant.util.json import json_loads_object
 
-from .const import DATA_BACKUP_AGENT_LISTENERS, DOMAIN, TEMP_DIR
+from .const import DATA_BACKUP_AGENT_LISTENERS, DATA_RUNNING_UPLOADS, DOMAIN, TEMP_DIR
 from .temp import make_temp_file
 
 if TYPE_CHECKING:
@@ -181,9 +182,24 @@ class ICloudBackupAgent(BackupAgent):
 
             self._hass.loop.call_soon_threadsafe(_call)
 
+        with _UploadGuard(self._hass, (self._entry.entry_id, backup.backup_id)) as guard:
+            await self._upload(
+                guard, open_stream, backup, filename_tar, filename_meta, _report
+            )
+
+    async def _upload(
+        self,
+        guard: _UploadGuard,
+        open_stream: Callable[[], Coroutine[Any, Any, AsyncIterator[bytes]]],
+        backup: AgentBackup,
+        filename_tar: str,
+        filename_meta: str,
+        report: Callable[[int, int], None],
+    ) -> None:
+        """Upload archive and metadata; all iCloud jobs run through ``guard``."""
         # Before reading the stream: if this backup is already complete in
         # iCloud Drive, there is no need to write gigabytes to disk.
-        if await self._prepare_target(backup, filename_tar, filename_meta):
+        if await self._prepare_target(guard, backup, filename_tar, filename_meta):
             _LOGGER.info(
                 "%s is already in iCloud Drive, not uploading it again", filename_tar
             )
@@ -201,9 +217,7 @@ class ICloudBackupAgent(BackupAgent):
             finally:
                 await self._hass.async_add_executor_job(tmp_file.close)
 
-            await self._hass.async_add_executor_job(
-                self._client.upload_file, tmp_path, filename_tar, _report
-            )
+            await guard.run(self._client.upload_file, tmp_path, filename_tar, report)
             _LOGGER.debug("Uploaded %s to iCloud Drive", filename_tar)
         finally:
             await self._hass.async_add_executor_job(_remove_quietly, tmp_path)
@@ -218,15 +232,19 @@ class ICloudBackupAgent(BackupAgent):
         # cancelled upload keeps its archive instead; it is either complete
         # or removed by _prepare_target on the next upload of this backup.
         try:
-            await self._upload_metadata(backup, filename_meta)
+            await self._upload_metadata(guard, backup, filename_meta)
         except Exception:
-            await self._remove_orphan(filename_tar, filename_meta)
+            await self._remove_orphan(guard, filename_tar, filename_meta)
             raise
         finally:
             self._invalidate_cache()
 
     async def _prepare_target(
-        self, backup: AgentBackup, filename_tar: str, filename_meta: str
+        self,
+        guard: _UploadGuard,
+        backup: AgentBackup,
+        filename_tar: str,
+        filename_meta: str,
     ) -> bool:
         """Deal with files left from an earlier upload of this backup.
 
@@ -246,7 +264,7 @@ class ICloudBackupAgent(BackupAgent):
         Nothing complete is deleted before the new copy is in place.
         """
         self._invalidate_cache()
-        has_tar, meta_raw = await self._hass.async_add_executor_job(
+        has_tar, meta_raw = await guard.run(
             self._client.get_copy, filename_tar, filename_meta
         )
         if meta_raw is not None:
@@ -269,30 +287,28 @@ class ICloudBackupAgent(BackupAgent):
                     "iCloud Drive already has this backup with different "
                     "encryption; delete it there first to upload it again"
                 )
-            await self._hass.async_add_executor_job(
-                self._client.delete_file, filename_meta
-            )
+            await guard.run(self._client.delete_file, filename_meta)
         if has_tar:
             _LOGGER.debug("Removing incomplete earlier upload %s", filename_tar)
-            await self._hass.async_add_executor_job(
-                self._client.delete_file, filename_tar
-            )
+            await guard.run(self._client.delete_file, filename_tar)
         return False
 
-    async def _upload_metadata(self, backup: AgentBackup, filename_meta: str) -> None:
+    async def _upload_metadata(
+        self, guard: _UploadGuard, backup: AgentBackup, filename_meta: str
+    ) -> None:
         meta_fd, meta_path = await self._hass.async_add_executor_job(
             make_temp_file, self._temp_dir, METADATA_SUFFIX
         )
         try:
             payload = json_dumps(backup.as_dict()).encode()
             await self._hass.async_add_executor_job(_write_and_close, meta_fd, payload)
-            await self._hass.async_add_executor_job(
-                self._client.upload_file, meta_path, filename_meta, None
-            )
+            await guard.run(self._client.upload_file, meta_path, filename_meta, None)
         finally:
             await self._hass.async_add_executor_job(_remove_quietly, meta_path)
 
-    async def _remove_orphan(self, filename_tar: str, filename_meta: str) -> None:
+    async def _remove_orphan(
+        self, guard: _UploadGuard, filename_tar: str, filename_meta: str
+    ) -> None:
         """Best effort: delete an archive whose metadata upload failed.
 
         The metadata upload has two requests. If iCloud stored the file but
@@ -301,15 +317,13 @@ class ICloudBackupAgent(BackupAgent):
         If that cannot be checked, the archive is kept.
         """
         try:
-            _, meta_raw = await self._hass.async_add_executor_job(
+            _, meta_raw = await guard.run(
                 self._client.get_copy, filename_tar, filename_meta
             )
             if meta_raw is not None:
                 _LOGGER.debug("%s arrived after all, keeping the archive", filename_meta)
                 return
-            await self._hass.async_add_executor_job(
-                self._client.delete_file, filename_tar
-            )
+            await guard.run(self._client.delete_file, filename_tar)
         except Exception:  # noqa: BLE001 - the original error is more important
             _LOGGER.warning(
                 "Could not remove %s from iCloud Drive after a failed upload; "
@@ -420,6 +434,72 @@ class ICloudBackupAgent(BackupAgent):
         if found := backups.get(backup_id):
             return found
         raise BackupNotFound(f"Backup {backup_id} not found")
+
+
+class _UploadGuard:
+    """Refuse a second upload of a backup while the first is still running.
+
+    "Running" includes worker threads of a cancelled upload: cancelling the
+    await does not stop them, and they may still create or delete files in
+    iCloud Drive. A new upload that decided on a folder listing taken in the
+    meantime could end up with "... 2" duplicates or a listed backup without
+    an archive. Waiting for the old threads is no option, because a hanging
+    request has no guaranteed end.
+
+    The count per key is: 1 for the upload task itself, plus 1 per
+    iCloud job submitted to the executor and not yet finished.
+    """
+
+    def __init__(self, hass: HomeAssistant, key: tuple[str, str]) -> None:
+        self._running = hass.data.setdefault(DATA_RUNNING_UPLOADS, {})
+        self._hass = hass
+        self._key = key
+
+    def __enter__(self) -> _UploadGuard:
+        if self._running.get(self._key):
+            raise BackupAgentError(
+                "An earlier upload of this backup to iCloud Drive is still "
+                "running; try again later"
+            )
+        self._running[self._key] = 1
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._release()
+
+    def _release(self) -> None:
+        self._running[self._key] -= 1
+        if not self._running[self._key]:
+            del self._running[self._key]
+
+    async def run[_T](self, func: Callable[..., _T], *args: Any) -> _T:
+        """Run an iCloud job in the executor; it counts until it finishes."""
+        future = self._hass.async_add_executor_job(func, *args)
+        self._running[self._key] += 1
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._release()
+
+        def _done(fut: asyncio.Future[Any]) -> None:
+            # Only matters if the await below was cancelled: then the job
+            # still counts until its thread finishes.
+            _release_once()
+            if not fut.cancelled() and fut.exception() is not None:
+                _LOGGER.debug("iCloud job finished with error", exc_info=fut.exception())
+
+        future.add_done_callback(_done)
+        try:
+            # shield: cancelling the upload must not pretend the job stopped.
+            return await asyncio.shield(future)
+        finally:
+            # asyncio does not promise that _done runs before this task
+            # resumes, so release here as soon as the job is known to be done.
+            if future.done():
+                _release_once()
 
 
 def _remove_quietly(path: str) -> None:

@@ -11,7 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import requests
 from requests import Response
+from requests.adapters import BaseAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -21,6 +23,7 @@ from homeassistant.components.backup import AgentBackup, BackupNotFound  # noqa:
 from homeassistant.core import HomeAssistant  # noqa: E402
 
 from custom_components.icloud_backup import api  # noqa: E402
+from custom_components.icloud_backup.const import DATA_RUNNING_UPLOADS  # noqa: E402
 from custom_components.icloud_backup.backup import (  # noqa: E402
     ICloudBackupAgent,
     suggested_filenames,
@@ -29,13 +32,20 @@ from custom_components.icloud_backup.backup import (  # noqa: E402
 ROOT = "FOLDER::com.apple.CloudDocs::root"
 
 
-class FakeSession:
+class FakeUploadAdapter(BaseAdapter):
+    """Plays the iCloud upload server behind a real requests.Session."""
+
     def __init__(self, drive):
+        super().__init__()
         self.drive = drive
         self.max_read = 0
+        self.on_send = None  # hook for tests
 
-    def post(self, url, data=None, headers=None, **kw):
+    def send(self, request, **kwargs):
+        if self.on_send:
+            self.on_send()
         # Read the body like http.client would, in blocks.
+        data = request.body
         body = b""
         while True:
             block = data.read(65536)
@@ -44,18 +54,33 @@ class FakeSession:
             self.max_read = max(self.max_read, len(block))
             body += block
         assert len(body) == len(data)
-        boundary = headers["Content-Type"].split("boundary=")[1].encode()
+        boundary = request.headers["Content-Type"].split("boundary=")[1].encode()
         part = body.split(b"--" + boundary)[1]
         content = part.split(b"\r\n\r\n", 1)[1][:-2]
-        self.drive.uploaded[url] = content
+        self.drive.uploaded[request.url] = content
         r = Response()
         r.status_code = 200
+        r.url = request.url
+        r.request = request
         r._content = json.dumps(
             {"singleFile": {"fileChecksum": "x", "wrappingKey": "y",
                             "referenceChecksum": "z", "size": len(content),
-                            "receipt": "r", "url": url}}
+                            "receipt": "r", "url": request.url}}
         ).encode()
         return r
+
+    def close(self):
+        pass
+
+
+class FakeSession(requests.Session):
+    def __init__(self, drive):
+        super().__init__()
+        self.adapter = FakeUploadAdapter(drive)
+        self.mount("https://", self.adapter)
+
+    def request(self, *args, **kwargs):
+        raise AssertionError("the upload body must not go through the shared session")
 
 
 class FakeDrive:
@@ -158,7 +183,7 @@ async def test_agent_roundtrip():
         assert progress[-1] == len(payload)
         assert all(0 < p <= len(payload) for p in progress)
         assert len(progress) <= 3
-        assert drive.session.max_read <= 65536  # streamed, not one big read
+        assert drive.session.adapter.max_read <= 65536  # streamed, not one big read
 
         backups = await agent.async_list_backups()
         assert [b.backup_id for b in backups] == ["abc123"]
@@ -468,9 +493,8 @@ def test_lock_is_free_while_upload_body_is_sent():
     drive = FakeDrive()
     client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
     lock_free = []
-    original_post = drive.session.post
 
-    def post(url, data=None, headers=None, **kw):
+    def probe_from_other_thread():
         def probe():
             if client._lock.acquire(blocking=False):
                 client._lock.release()
@@ -481,9 +505,8 @@ def test_lock_is_free_while_upload_body_is_sent():
         t = threading.Thread(target=probe)
         t.start()
         t.join()
-        return original_post(url, data=data, headers=headers, **kw)
 
-    drive.session.post = post
+    drive.session.adapter.on_send = probe_from_other_thread
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
         tmp.write(b"payload")
     try:
@@ -492,6 +515,35 @@ def test_lock_is_free_while_upload_body_is_sent():
         os.remove(tmp.name)
     assert lock_free == [True]
     assert "b" in [drive.nodes[i]["name"] for i in drive.nodes]
+
+
+def test_session_that_cannot_be_isolated_posts_under_the_lock():
+    import threading
+
+    drive = FakeDrive()
+    client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
+    adapter = drive.session.adapter
+    lock_free = []
+
+    class PlainSession:
+        """Not a requests.Session."""
+
+        def post(self, url, data=None, headers=None):
+            t = threading.Thread(target=lambda: lock_free.append(
+                client._lock.acquire(blocking=False) and (client._lock.release() or True)))
+            t.start()
+            t.join()
+            request = SimpleNamespace(body=data, headers=headers, url=url)
+            return adapter.send(request)
+
+    drive.session = PlainSession()
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(b"payload")
+    try:
+        client.upload_file(tmp.name, "b.tar")
+    finally:
+        os.remove(tmp.name)
+    assert lock_free == [False]
 
 
 def test_upload_body_bypasses_shared_session_state():
@@ -541,7 +593,7 @@ def test_upload_body_bypasses_shared_session_state():
     body = api._MultipartBody(io.BytesIO(b"abc"), "f", "f.tar", 3)
     upload = api._isolated_session(session)
     response = api._post_isolated(
-        upload, session, "https://upload/1", data=body, headers={"Content-Type": body.content_type}
+        upload, "https://upload/1", data=body, headers={"Content-Type": body.content_type}
     )
     assert response.json() == {"ok": True}
     sent = adapter.last_request
@@ -680,11 +732,68 @@ async def test_cancel_during_metadata_upload_keeps_archive():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+        # The old worker thread still runs. A new upload of the same backup -
+        # even through a new agent, as after a reload - must not start.
+        from homeassistant.components.backup import BackupAgentError
+
+        new_agent = ICloudBackupAgent(hass, agent._entry)
+        with pytest.raises(BackupAgentError, match="still running"):
+            await new_agent.async_upload_backup(
+                open_stream=_stream_of(b"data"), backup=make_backup(4)
+            )
+
         release.set()
         while not worker_done.is_set():
             await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)  # let the done callback run
 
         # Archive and metadata both arrived: a complete, restorable backup.
         assert len(_folder_files(drive)) == 2
         assert await _download(agent) == b"data"
+
+        # Once the old thread is done, uploading again is allowed (and finds
+        # the complete copy).
+        client.upload_file = original
+        await new_agent.async_upload_backup(open_stream=_stream_of(b"data"), backup=make_backup(4))
+        assert len(_folder_files(drive)) == 2
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_upload_of_same_backup_is_refused():
+    import threading
+
+    from homeassistant.components.backup import BackupAgentError
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        original = client.upload_file
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(local_path, remote_name, on_progress=None):
+            started.set()
+            release.wait(5)
+            return original(local_path, remote_name, on_progress)
+
+        client.upload_file = slow
+        first = hass.async_create_task(
+            agent.async_upload_backup(open_stream=_stream_of(b"data"), backup=make_backup(4))
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        with pytest.raises(BackupAgentError, match="still running"):
+            await agent.async_upload_backup(open_stream=_stream_of(b"data"), backup=make_backup(4))
+
+        # Another backup is not affected.
+        other = dataclasses.replace(make_backup(4), backup_id="other", name="Other")
+        client.upload_file = original
+        await agent.async_upload_backup(open_stream=_stream_of(b"x"), backup=other)
+
+        release.set()
+        await first
+        assert sorted(b.backup_id for b in await agent.async_list_backups()) == ["abc123", "other"]
+        assert DATA_RUNNING_UPLOADS not in hass.data or hass.data[DATA_RUNNING_UPLOADS] == {}
         await hass.async_stop(force=True)

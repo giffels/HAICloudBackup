@@ -29,3 +29,10 @@ STALE_TEMP_AGE: Final = 24 * 3600
 DATA_BACKUP_AGENT_LISTENERS: HassKey[list[Callable[[], None]]] = HassKey(
     f"{DOMAIN}.backup_agent_listeners"
 )
+
+# Running uploads, keyed by (config entry ID, backup ID). Kept in hass.data
+# rather than in the agent or client, because Home Assistant creates new
+# agents (and a reload a new client) while worker threads may still run.
+DATA_RUNNING_UPLOADS: HassKey[dict[tuple[str, str], int]] = HassKey(
+    f"{DOMAIN}.running_uploads"
+)

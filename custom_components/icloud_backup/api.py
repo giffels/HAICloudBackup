@@ -165,12 +165,8 @@ def _isolated_session(session: Any) -> requests.Session | None:
     return upload
 
 
-def _post_isolated(
-    upload: requests.Session | None, session: Any, url: str, **kwargs: Any
-) -> Response:
+def _post_isolated(upload: requests.Session, url: str, **kwargs: Any) -> Response:
     """POST through ``upload`` (from _isolated_session), then release it."""
-    if upload is None:
-        return session.post(url, **kwargs)
     try:
         return upload.request("POST", url, **kwargs)
     finally:
@@ -350,13 +346,16 @@ class ICloudBackupClient:
 
         reader.seek(0)
         body = _MultipartBody(reader, remote_name, remote_name, size, on_progress)
-        response = _post_isolated(
-            upload_session,
-            drive.session,
-            content_url,
-            data=body,
-            headers={"Content-Type": body.content_type},
-        )
+        headers = {"Content-Type": body.content_type}
+        if upload_session is None:
+            # Not a requests.Session (pyicloud's is one): it cannot be
+            # isolated, so send through it the slow but safe way.
+            with self._lock:
+                response = drive.session.post(content_url, data=body, headers=headers)
+        else:
+            response = _post_isolated(
+                upload_session, content_url, data=body, headers=headers
+            )
         drive._raise_if_error(response)  # noqa: SLF001
         file_info = response.json()["singleFile"]
 
