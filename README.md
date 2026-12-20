@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="HAICloud Backup logo: a shark jumping through a cloud with a backup arrow" width="200">
+</p>
+
 # iCloud Drive Backup für Home Assistant
 
 Custom Integration, die **iCloud Drive als Backup-Speicherort** in Home Assistant bereitstellt. Sie funktioniert wie die offiziellen Integrationen für Google Drive, OneDrive oder WebDAV: Nach der Einrichtung erscheint „iCloud Drive“ unter *Einstellungen → System → Backups → Speicherorte* und kann für automatische Backups aktiviert werden.
