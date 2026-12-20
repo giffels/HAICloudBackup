@@ -9,6 +9,6 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/giffels/HAICloudBackup/issues",
   "loggers": ["pyicloud"],
-  "requirements": ["pyicloud>=2.7.0,<2027"],
+  "requirements": ["pyicloud>=2.7.0,<=2026.12.4"],
   "version": "0.1.0"
 }

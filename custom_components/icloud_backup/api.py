@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+import inspect
 import io
 import logging
 import os
@@ -242,6 +243,29 @@ def _post_isolated(upload: requests.Session, url: str, **kwargs: Any) -> Respons
         upload.close()
 
 
+def _upload_helper_style(get_url: Any, update: Any) -> str | None:
+    """Tell how pyicloud's private upload helpers want to be called.
+
+    Returns "legacy" for (file_object, zone) without request parameters,
+    "request_params" if both take a ``request_params`` argument (pyicloud
+    2026.12 and later), and None for anything else, so that the caller
+    falls back to pyicloud's own upload, which always matches the
+    installed version.
+    """
+    try:
+        url_params = inspect.signature(get_url).parameters
+        update_params = inspect.signature(update).parameters
+    except (TypeError, ValueError):
+        return None
+    has_url = "request_params" in url_params
+    has_update = "request_params" in update_params
+    if has_url and has_update:
+        return "request_params"
+    if not has_url and not has_update:
+        return "legacy"
+    return None
+
+
 class FileDownload:
     """A running download. Both methods block; call them in the executor."""
 
@@ -402,11 +426,25 @@ class ICloudBackupClient:
             update = getattr(drive, "_update_contentws", None)
             if get_url is None or update is None:
                 return False
+            style = _upload_helper_style(get_url, update)
+            if style is None:
+                _LOGGER.debug("pyicloud upload helpers changed, using fallback")
+                return False
             folder = self._folder()
             zone = folder.data["zone"]
             folder_id = folder.data["docwsid"]
+            # Both document requests need the upload token. pyicloud up to
+            # 2026.10 added it to the shared drive.params inside get_url, so
+            # update() got it implicitly. Newer versions leave drive.params
+            # alone and send_file passes one snapshot with the token to both
+            # helpers; do the same, or update() would miss the token.
+            extra: dict[str, Any] = {}
+            if style == "request_params":
+                params = dict(drive.params)
+                params.update(drive._get_token_from_cookie())  # noqa: SLF001
+                extra = {"request_params": params}
             try:
-                document_id, content_url = get_url(reader, zone)
+                document_id, content_url = get_url(reader, zone, **extra)
             except TypeError:
                 _LOGGER.debug("pyicloud upload helpers changed, using fallback")
                 return False
@@ -434,7 +472,7 @@ class ICloudBackupClient:
         file_info = response.json()["singleFile"]
 
         with self._lock:
-            update(folder_id, file_info, document_id, reader, zone)
+            update(folder_id, file_info, document_id, reader, zone, **extra)
         return True
 
     def delete_file(self, name: str) -> None:

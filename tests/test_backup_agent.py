@@ -93,6 +93,10 @@ class FakeDrive:
         self.uploaded = {}
         self.session = FakeSession(self)
         self.counter = 0
+        self.params = {"dsid": "1"}
+
+    def _get_token_from_cookie(self):
+        return {"token": "T"}
 
     @property
     def root(self):
@@ -111,11 +115,18 @@ class FakeDrive:
         self.nodes[parent]["items"].append(fid)
 
     def _get_upload_contentws_url(self, file_object, zone="com.apple.CloudDocs"):
+        # pyicloud up to 2026.10: adds the token to the shared params in place.
+        self.params.update(self._get_token_from_cookie())
         assert "/" not in file_object.name
         self.counter += 1
         return f"doc{self.counter}", f"https://upload/{self.counter}"
 
     def _update_contentws(self, folder_id, info, document_id, file_object, zone="x", **kw):
+        # Apple needs the upload token on this request, too.
+        assert self.params.get("token") == "T", "update without upload token"
+        return self._store(folder_id, info, document_id, file_object, zone)
+
+    def _store(self, folder_id, info, document_id, file_object, zone):
         name = os.path.basename(file_object.name)
         base, ext = name.rsplit(".", 1)
         fid = f"FILE::com.apple.CloudDocs::{document_id}"
@@ -142,6 +153,27 @@ class FakeDrive:
             if node_id in n.get("items", []):
                 n["items"].remove(node_id)
         del self.nodes[node_id]
+
+
+class FakeDriveWithRequestParams(FakeDrive):
+    """pyicloud 2026.12 and later: no change to the shared params; send_file
+    passes one parameter snapshot with the token to both helpers."""
+
+    def _get_upload_contentws_url(self, file_object, zone="com.apple.CloudDocs",
+                                  request_params=None):
+        params = dict(self.params if request_params is None else request_params)
+        if request_params is None:
+            params.update(self._get_token_from_cookie())
+        assert "/" not in file_object.name
+        self.counter += 1
+        return f"doc{self.counter}", f"https://upload/{self.counter}"
+
+    def _update_contentws(self, folder_id, info, document_id, file_object,
+                          zone="x", request_params=None, **kw):
+        params = self.params if request_params is None else request_params
+        assert params.get("token") == "T", "update without upload token"
+        assert "token" not in self.params, "shared params were changed"
+        return self._store(folder_id, info, document_id, file_object, zone)
 
 
 def make_backup(size):
@@ -812,3 +844,56 @@ def test_multipart_names_are_quoted():
     head = data.split(b"\r\n\r\n", 1)[0].decode()
     assert 'filename="my %22best%22.tar"' in head
     assert len(data) == len(body)
+
+
+def _upload_and_read_back(drive):
+    client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(b"payload")
+    try:
+        client.upload_file(tmp.name, "b.tar")
+    finally:
+        os.remove(tmp.name)
+    download = client.open_download("b.tar")
+    try:
+        return download.read_chunk()
+    finally:
+        download.close()
+
+
+def test_streaming_upload_with_request_params_helpers():
+    drive = FakeDriveWithRequestParams()
+    assert _upload_and_read_back(drive) == b"payload"
+    assert drive.session.adapter.timeouts == [api.UPLOAD_TIMEOUT]  # streamed, not fallback
+
+
+def test_streaming_upload_with_legacy_helpers():
+    drive = FakeDrive()
+    assert _upload_and_read_back(drive) == b"payload"
+    assert drive.session.adapter.timeouts == [api.UPLOAD_TIMEOUT]
+
+
+def test_mixed_helper_signatures_use_pyicloud_upload():
+    class Mixed(FakeDriveWithRequestParams):
+        def _update_contentws(self, folder_id, info, document_id, file_object, zone="x", **kw):
+            raise AssertionError("must not be called")
+
+    drive = Mixed()
+    client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
+    calls = []
+
+    class Folder:
+        data = {"zone": "z", "docwsid": "d"}
+
+        def upload(self, f):
+            calls.append(f.read())
+
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(b"hello")
+    try:
+        with patch.object(client, "_folder", return_value=Folder()):
+            client.upload_file(tmp.name, "b.tar")
+    finally:
+        os.remove(tmp.name)
+    assert calls == [b"hello"]
+    assert drive.session.adapter.timeouts == []
