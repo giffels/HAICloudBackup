@@ -288,3 +288,63 @@ async def test_listing_reads_folder_once():
         # Root and backup folder, once each - not once per backup.
         assert len(listings) == 2
         await hass.async_stop(force=True)
+
+
+async def _agent_on_fake_drive(hass):
+    drive = FakeDrive()
+    client = api.ICloudBackupClient(SimpleNamespace(drive=drive), "HA")
+    entry = SimpleNamespace(runtime_data=client, title="t", entry_id="e1",
+                            async_start_reauth=lambda h: None)
+    return drive, client, ICloudBackupAgent(hass, entry)
+
+
+def _stream_of(payload):
+    async def open_stream():
+        async def gen():
+            yield payload
+        return gen()
+    return open_stream
+
+
+def _folder_files(drive):
+    folder = drive.nodes[drive.nodes[ROOT]["items"][0]]
+    return sorted(
+        f"{drive.nodes[i]['name']}.{drive.nodes[i]['extension']}" for i in folder["items"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_reupload_replaces_earlier_copy():
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, _, agent = await _agent_on_fake_drive(hass)
+        await agent.async_upload_backup(open_stream=_stream_of(b"old!"), backup=make_backup(4))
+        await agent.async_upload_backup(open_stream=_stream_of(b"new!"), backup=make_backup(4))
+
+        assert len(_folder_files(drive)) == 2  # one archive, one metadata file
+        stream = await agent.async_download_backup("abc123")
+        assert b"".join([c async for c in stream]) == b"new!"
+        await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_metadata_upload_removes_archive():
+    from homeassistant.components.backup import BackupAgentError
+
+    with tempfile.TemporaryDirectory() as cfg:
+        hass = HomeAssistant(cfg)
+        drive, client, agent = await _agent_on_fake_drive(hass)
+        original = client.upload_file
+
+        def failing(local_path, remote_name, on_progress=None):
+            if remote_name.endswith(".metadata.json"):
+                raise OSError("network gone")
+            return original(local_path, remote_name, on_progress)
+
+        client.upload_file = failing
+        with pytest.raises(BackupAgentError):
+            await agent.async_upload_backup(open_stream=_stream_of(b"data"), backup=make_backup(4))
+
+        assert _folder_files(drive) == []
+        assert await agent.async_list_backups() == []
+        await hass.async_stop(force=True)

@@ -181,6 +181,19 @@ class ICloudBackupAgent(BackupAgent):
             finally:
                 await self._hass.async_add_executor_job(tmp_file.close)
 
+            # iCloud does not overwrite: a file with an existing name is
+            # stored under a new name ("... 2.tar"), which we would never
+            # find again. Remove an earlier copy of this backup first, the
+            # metadata before the archive, so that a half-removed copy is
+            # never listed.
+            self._invalidate_cache()
+            await self._hass.async_add_executor_job(
+                self._client.delete_file, filename_meta
+            )
+            await self._hass.async_add_executor_job(
+                self._client.delete_file, filename_tar
+            )
+
             await self._hass.async_add_executor_job(
                 self._client.upload_file, tmp_path, filename_tar, _report
             )
@@ -188,6 +201,18 @@ class ICloudBackupAgent(BackupAgent):
         finally:
             await self._hass.async_add_executor_job(_remove_quietly, tmp_path)
 
+        # The metadata file goes last: only then is the backup listed. If it
+        # fails, remove the archive, which would otherwise stay in iCloud
+        # Drive without Home Assistant knowing about it.
+        try:
+            await self._upload_metadata(backup, filename_meta)
+        except BaseException:
+            await self._remove_orphan(filename_tar)
+            raise
+        finally:
+            self._invalidate_cache()
+
+    async def _upload_metadata(self, backup: AgentBackup, filename_meta: str) -> None:
         meta_fd, meta_path = await self._hass.async_add_executor_job(
             tempfile.mkstemp, METADATA_SUFFIX, "icloud_backup_"
         )
@@ -200,7 +225,19 @@ class ICloudBackupAgent(BackupAgent):
         finally:
             await self._hass.async_add_executor_job(_remove_quietly, meta_path)
 
-        self._invalidate_cache()
+    async def _remove_orphan(self, filename_tar: str) -> None:
+        """Best effort: delete an archive whose metadata upload failed."""
+        try:
+            await self._hass.async_add_executor_job(
+                self._client.delete_file, filename_tar
+            )
+        except Exception:  # noqa: BLE001 - the original error is more important
+            _LOGGER.warning(
+                "Could not remove %s from iCloud Drive after a failed upload; "
+                "delete it by hand",
+                filename_tar,
+                exc_info=True,
+            )
 
     # ---------------------------------------------------------------- download
 
