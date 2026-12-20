@@ -52,6 +52,8 @@ logger:
 
 ## Tests
 
+Den vollständigen Testplan, auch mit echtem Home Assistant und Apple Account, und die Schritte zum Anheben der pyicloud-Version beschreibt [docs/testing.md](docs/testing.md).
+
 Die Integration ist mit pyicloud 2.7.0 (die Version, die die offizielle Apple-iCloud-Integration festlegt), 2026.10.1 und 2026.12.4 getestet. Die Upload-Funktion nutzt interne Funktionen von pyicloud, deren Verhalten sich auch ohne neue Hauptversion ändert (2026.12 hat etwa die Übergabe des Upload-Tokens umgestellt). pyicloud erscheint fast monatlich und mit Datum als Versionsnummer; deshalb begrenzt `manifest.json` die Version genau auf die zuletzt getestete. Vor dem Anheben der Grenze mit der neuen Version die Tests laufen lassen und die Signaturen von `DriveService._get_upload_contentws_url`, `_update_contentws` und `send_file` mit `api.py` vergleichen. Die Tests allein reichen dafür nicht, weil sie mit einem nachgebauten iCloud Drive arbeiten.
 
 ```bash
